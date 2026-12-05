@@ -183,6 +183,7 @@ python build.py --skip-mp / --skip-fe # 跳过下载后端 / 前端
 
 - **只构建当前上游版本**：`build.py` 的 `UPSTREAM_TAG` 钉死上游 tag，同一次构建结果可复现；升级上游就是改这一个常量（`tools/bump_upstream.py` 自动改并同步 `manifest`）
 - **版本号 = 上游 tag**（去前导 `v`）：上游 `v3.0.10-1` → 应用版本 `3.0.10-1`，git tag 同名
+- **fnpack 钉在 1.3.4**（`build.py` 的 `FNPACK_VERSION`，缓存二进制会自动校验版本并重下）；1.3.3 起打包默认要求开发者证书签名，本仓库走 GitHub Releases 手动安装，打包固定 `--nosign`，安装时会提示「未经验证应用安全提示」。要出签名包需先 `fnpack cert import` 导入证书，再去掉该参数
 - **manifest 的 `changelog` 只保留当前版本一条**，每次跟进整条替换；Release 正文只取「版本号 + 第 1 条」
 - 打 tag 前须先同步 `manifest` 的 `version`，CI 会校验二者一致，不一致直接失败
 

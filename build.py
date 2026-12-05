@@ -82,7 +82,10 @@ FE_DIR = BUILD_DIR / "frontend"               # 前端 dist
 PYTHON_DIR = BUILD_DIR / "python"             # 自带 Python 运行时 + 依赖（--with-runtime 时）
 VERSION_FILE = BUILD_DIR / "versions.json"
 
-FNPACK_VERSION = "1.2.3"
+# fnpack 版本（官方下载站）。1.3.3 起打包默认要求开发者证书签名，1.3.4 是当前版本。
+# 本仓库分发走 GitHub Releases + 应用中心手动安装（不上架商店），CI 也没有开发者
+# 私钥，故打包固定加 --nosign（见 build_fpk），否则无证书的构建会直接失败。
+FNPACK_VERSION = "1.3.4"
 # GitHub 加速前缀，顺序即降级顺序（**先直连，再按此表逐个试**）。
 #
 # 清单与顺序**参照同作者的 fnos-qbittorrent**（app/bin/gateway-proxy.py 的
@@ -943,11 +946,32 @@ def _trim_runtime(python_dir):
 # ---------------------------------------------------------------------------
 # fnpack
 # ---------------------------------------------------------------------------
+def fnpack_local_version(fnpack_bin):
+    """读取 fnpack 二进制自报的版本号，读取失败返回 None。
+
+    fnpack 没有 version 子命令，但**不带参数**运行时会在 banner 里打印
+    "Version X.Y.Z"（1.2.3 / 1.3.4 都如此），据此判断缓存二进制是否过期。
+    """
+    try:
+        proc = subprocess.run([str(fnpack_bin)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"\bVersion\s+(\d+\.\d+\.\d+)", (proc.stdout or "") + (proc.stderr or ""))
+    return m.group(1) if m else None
+
+
 def ensure_fnpack(force=False):
     bin_name = fnpack_bin_name()
     fnpack_bin = TOOLS_DIR / bin_name
+    # 缓存按版本号校验，而不是"存在且非空"就复用：TOOLS_DIR 里的二进制跨构建
+    # 持久化，只看存在性会在升级 FNPACK_VERSION 后继续用旧版（1.2.3 不支持
+    # --nosign），表现为改了常量却毫无效果。
     if fnpack_bin.exists() and fnpack_bin.stat().st_size > 0 and not force:
-        return fnpack_bin
+        cached = fnpack_local_version(fnpack_bin)
+        if cached == FNPACK_VERSION:
+            return fnpack_bin
+        log(f"==> 缓存 fnpack 版本为 {cached or '未知'}，需要 {FNPACK_VERSION}，重新下载 ...")
+        force = True
     log("==> 下载 fnpack ...")
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     if not download(get_fnpack_url(), fnpack_bin, force):
@@ -1245,7 +1269,25 @@ def build_fpk(fnpack_bin, include_runtime, target_arch=None):
     """在 .local-build/pkg/ 下调用 fnpack 打包，产物输出到项目根。"""
     pkg = prepare_pkg(include_runtime, target_arch)
     log("==> 打包 ...")
-    result = subprocess.run([str(fnpack_bin), "build", "."], cwd=str(pkg))
+    # 1.3.3 起 fnpack 默认用开发者证书签名，未导入证书时直接报
+    # "Developer certificate is not configured" 并失败。本包的发布渠道是
+    # GitHub Releases + 应用中心手动安装（不上架商店），CI 也不该持有开发者私钥，
+    # 所以固定 --nosign：产物与 1.2.3 时代一致（无 META-INF 签名），手动安装时
+    # 系统会提示"未经验证应用安全提示"，属预期行为。
+    # 若将来要上架应用中心：先 fnpack cert import 导入证书，再去掉 --nosign
+    # （或改成 --key/--cert 指向 CI secrets 里的签名材料）。
+    #
+    # fnpack 会在系统临时目录里解包并重打 app.tgz（失败时还会留下 fnpack.build-*
+    # 垃圾）。这里把 TMP 指到 .local-build/tmp：
+    #   1. 所有构建中间产物收敛在 .local-build（与"项目根不残留"的约定一致），
+    #      失败也不污染系统 %TEMP%；
+    #   2. 部分受限环境只允许写工作区，系统临时目录不可写会让 fnpack 直接报
+    #      "Create tmp dir error ... Access is denied"。
+    tmp_dir = BUILD_DIR / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, TMP=str(tmp_dir), TEMP=str(tmp_dir), TMPDIR=str(tmp_dir))
+    result = subprocess.run([str(fnpack_bin), "build", "--nosign", "."],
+                            cwd=str(pkg), env=env)
     if result.returncode != 0:
         log("fnpack build 失败")
         sys.exit(result.returncode)
