@@ -6,9 +6,11 @@ MoviePilot fnOS 应用 跨平台构建脚本（推荐，Windows / Linux / macOS 
 功能：
   1. 下载 MoviePilot V3 后端源码与前端 dist，统一收敛到 .local-build/
   2. （可选 --with-runtime）准备自带 Python 运行时与全部依赖到 .local-build/python
-  3. 在 .local-build/pkg/ 组装干净的应用目录树（只含进包内容）
+  3. 在 .local-build/pkg/ 组装干净的应用目录树（只含进包内容），并按目标架构
+     改写包内 manifest 的 platform 声明（amd64 -> x86、arm64 -> arm）
   4. 按开发机平台自动下载 fnpack 并打包
-  5. 产物命名 moviepilot-<version>.fpk
+  5. 有开发者证书就给 .fpk 签名（提交应用中心上架必需），产物命名
+     moviepilot-<version>.fpk
 
 设计（参照 fnos-transmission）：
   - 所有下载/解压/构建产物统一放在 .local-build/（已 gitignore，不入库）
@@ -27,6 +29,12 @@ MoviePilot fnOS 应用 跨平台构建脚本（推荐，Windows / Linux / macOS 
                                    # 打包自带 Python 3.14 运行时与全部依赖
   python build.py --with-runtime --no-build
                                    # 严格模式：禁止源码构建，只用预编译 wheel
+  python build.py --sign           # 必须签名（没有可用证书就报错退出）
+  python build.py --nosign         # 不签名（仅本地调试，官方不接受上架）
+  python build.py --sign --key D:\\signing\\developer.key --cert D:\\signing\\developer.crt
+                                   # 用指定证书签名；也可用环境变量 FNPACK_KEY /
+                                   # FNPACK_CRT 传路径（CI 即如此），或先
+                                   # `fnpack cert import` 导入一次后直接 --sign
 
 自带 Python 运行时（--with-runtime）：
   MoviePilot V3 的 pyproject.toml 声明 requires-python >=3.14，而 fnOS 应用中心
@@ -55,6 +63,10 @@ MoviePilot fnOS 应用 跨平台构建脚本（推荐，Windows / Linux / macOS 
   因为 fnpack 在 Windows 上无法产出与目标 NAS 绑定的包，宁可包大也不打出
   缺 sites 模块的坏包（该模块所在目录随上游重构变过，见 fetch_resources）。
 
+  manifest 的 platform 字段同样跟随目标架构（见 write_pkg_manifest_platform）：
+  amd64 写 x86、arm64 写 arm。仓库里那份 manifest 不参与改写，保留 all 仅作为
+  「无法判定目标架构」（Windows 本地构建）时的缺省值。
+
 说明：
   本应用为 Python 后端 + 预编译前端，无需交叉编译原生二进制、无需 npm 构建。
   外部资源下载走代理降级（直连 → 内置加速前缀列表，见 PROXIES）。
@@ -62,14 +74,17 @@ MoviePilot fnOS 应用 跨平台构建脚本（推荐，Windows / Linux / macOS 
 import os
 import sys
 import json
+import base64
 import shutil
 import argparse
 import hashlib
 import platform
 import re
 import subprocess
+import tarfile
 import urllib.error
 import urllib.request
+from datetime import date
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -82,9 +97,13 @@ FE_DIR = BUILD_DIR / "frontend"               # 前端 dist
 PYTHON_DIR = BUILD_DIR / "python"             # 自带 Python 运行时 + 依赖（--with-runtime 时）
 VERSION_FILE = BUILD_DIR / "versions.json"
 
-# fnpack 版本（官方下载站）。1.3.3 起打包默认要求开发者证书签名，1.3.4 是当前版本。
-# 本仓库分发走 GitHub Releases + 应用中心手动安装（不上架商店），CI 也没有开发者
-# 私钥，故打包固定加 --nosign（见 build_fpk），否则无证书的构建会直接失败。
+# fnpack 版本（官方下载站）。1.3.3 起打包默认要用开发者证书签名（没证书直接失败），
+# 1.3.4 是当前版本。本脚本两种产物都支持，签名与否由 resolve_signing() 决定：
+#   - 导入过开发者证书（fnpack cert import）→ 默认签名（上架应用中心必须）；
+#   - 没证书 → 退回 --nosign 出未签名包（只能手动安装，应用中心拒收）。
+# 签名包为什么只能在 Linux/macOS 上出：签名覆盖包内每个文件的 sha256，签完再改
+# 归档就作废；而 fnpack 在 Windows 上把文件写成 0666，自带运行时 bin/python3 因此
+# 没有可执行位，装到 NAS 上 cmd/lib.sh 的 [ -x ] 探测会失败。详见 resolve_signing。
 FNPACK_VERSION = "1.3.4"
 # GitHub 加速前缀，顺序即降级顺序（**先直连，再按此表逐个试**）。
 #
@@ -1132,6 +1151,92 @@ def _audit_runtime_links(root):
     log(f"==> 运行时符号链接审计通过（{links} 个链接，全部为包内相对链接）")
 
 
+# ---------------------------------------------------------------------------
+# 包内 manifest 的 platform 声明（按目标架构填写）
+# ---------------------------------------------------------------------------
+# fnOS 的 manifest 用 platform 表示「这一份包」支持哪些架构，合法取值只有
+# x86 / arm / all（不填时平台按 x86 处理；旧字段 arch 已废弃）：
+#     x86  —— 仅 x86_64 设备
+#     arm  —— 仅 aarch64（ARM64）设备
+#     all  —— 一份包同时支持两种设备
+# 本应用自带**按架构编译**的 CPython 运行时与原生依赖（sites 的 .so、
+# pydantic-core / orjson / lxml 等 wheel），CI 也是 amd64 / arm64 各打一份，
+# 每份包的真实适用范围只有一种架构。若仍然声明 all，审核侧看到的是「一份包
+# 支持两种架构」，与包里只有单一架构二进制的事实不符（官方 FAQ 明确说明：
+# 填 all 不会自动兼容两种架构，需分别在对应架构上验证），装机时应用中心也
+# 不会按真实架构筛选。
+# 因此组装 pkg 时按 target_arch 改写这一行。**只改 pkg 副本**，仓库里那份
+# manifest 始终不动 —— 这样中途失败也不会留下「platform = arm」脏值，不需要
+# 「改完再还原」的步骤（还原漏一次，下一次构建就会把脏值当成原始值）。
+PLATFORM_BY_ARCH = {"amd64": "x86", "arm64": "arm"}
+MANIFEST_PLATFORMS = ("x86", "arm", "all")
+# 行首键名 + 等号（保留原对齐空白），只替换等号右侧到行尾的取值。
+# 末尾的 \r? 单独成组：Windows 上 core.autocrlf=true 时工作区这份 manifest 是
+# CRLF（打包给 fnOS 的是 Linux CI 的 LF 版本），两种行尾都要能改且不破坏行尾。
+MANIFEST_PLATFORM_RE = re.compile(r"(?m)^([ \t]*platform[ \t]*=[ \t]*)([^\r\n]*)(\r?)$")
+
+
+def read_manifest_platform(text):
+    """从 manifest 文本里取 platform 取值，没有该行时返回空串。"""
+    m = MANIFEST_PLATFORM_RE.search(text)
+    return m.group(2).strip() if m else ""
+
+
+def write_pkg_manifest_platform(pkg_dir, target_arch):
+    """把打包副本（pkg/manifest）的 platform 改成目标架构对应的取值。
+
+    只读写 pkg 目录下的副本；项目根那份 manifest 不在此函数的可达路径里。
+    target_arch 为 None（Windows 本地构建，无法判定目标 NAS 架构）时保留原声明：
+    这种包保留了全部 sites 变体，与 all 相符，但它不含自带运行时，只用于本地
+    试装，不作为发布/送审产物。
+    """
+    manifest = Path(pkg_dir) / "manifest"
+    if not manifest.exists():
+        log("错误: 打包目录缺少 manifest，无法写 platform 声明")
+        sys.exit(1)
+
+    with open(manifest, "r", encoding="utf-8", newline="") as f:
+        text = f.read()
+    current = read_manifest_platform(text)
+
+    if target_arch is None:
+        log(f"警告: 未判定目标架构，包内 platform 保留原声明（{current or '未填写'}）。"
+            f"该包保留全部 sites 变体，仅用于本地试装；发布/送审请显式 --arch。")
+        return current
+
+    value = PLATFORM_BY_ARCH.get(target_arch)
+    if value is None:
+        log(f"错误: 未知目标架构 {target_arch}，platform 只能按 "
+            f"{' / '.join(sorted(PLATFORM_BY_ARCH))} 填写")
+        sys.exit(1)
+    if value not in MANIFEST_PLATFORMS:
+        log(f"错误: platform 取值 {value} 不在 {' / '.join(MANIFEST_PLATFORMS)} 之内")
+        sys.exit(1)
+
+    new_text, hits = MANIFEST_PLATFORM_RE.subn(
+        lambda m: m.group(1) + value + m.group(3), text)
+    if hits > 1:
+        log(f"错误: 打包副本的 manifest 里有 {hits} 行 platform，无法确定改哪一行")
+        sys.exit(1)
+    if hits == 0:
+        # manifest 缺这一行时补在末尾：fnpack 按行解析键值，位置不影响语义。
+        # 键名列宽与仓库 manifest 现有的对齐方式一致（等号在第 22 列）；
+        # 行尾跟随文件本身（LF / CRLF），不制造混合行尾。
+        nl = "\r\n" if "\r\n" in text else "\n"
+        new_text = (text.rstrip("\r\n") + nl + "platform" + " " * 14
+                    + f"= {value}" + nl)
+        log("警告: 原 manifest 没有 platform 行，已在打包副本末尾补写")
+
+    with open(manifest, "w", encoding="utf-8", newline="") as f:
+        f.write(new_text)
+
+    if current == value:
+        log(f"==> 包内 platform 声明: {value}（目标架构 {target_arch}，与原声明一致）")
+    else:
+        log(f"==> 包内 platform 声明: {current or '未填写'} -> {value}（目标架构 {target_arch}）")
+    return value
+
+
 def prepare_pkg(include_runtime, target_arch=None):
     """把仓库源码 + 构建产物组装到 .local-build/pkg/，返回 pkg 目录。"""
     if PKG_DIR.exists():
@@ -1188,6 +1293,10 @@ def prepare_pkg(include_runtime, target_arch=None):
         src = PROJECT_DIR / f
         if src.exists():
             shutil.copy2(src, PKG_DIR / f)
+
+    # 6. manifest 的 platform 按目标架构填写（分架构包只声明自己那一种架构，
+    #    审核与装机都据此判定适用范围）。只写 pkg 副本，仓库 manifest 不动。
+    write_pkg_manifest_platform(PKG_DIR, target_arch)
 
     _report_pkg_write_cost(PKG_DIR)
 
@@ -1265,18 +1374,318 @@ def _report_pkg_write_cost(pkg_dir):
             log(f"==> 运行时符号链接保留正常（{links} 个），未产生多余副本")
 
 
-def build_fpk(fnpack_bin, include_runtime, target_arch=None):
-    """在 .local-build/pkg/ 下调用 fnpack 打包，产物输出到项目根。"""
+# ---------------------------------------------------------------------------
+# 开发者证书签名（提交应用中心上架必需）
+# ---------------------------------------------------------------------------
+# 官方口径（developer.fnnas.com「应用签名」「fnpack」）：
+#   - 上架必须提交**用当前开发者证书签名**的 .fpk；`--nosign` 包只能本地调试，
+#     开发者中心明确不接受无签名/证书无效/证书不属于当前开发者的包；
+#   - 证书由开发者中心签发（上传 CSR 换 .crt），一个开发者同时只有一张、一年
+#     有效；过期或注销后要重新生成私钥 + CSR 申请，再把新证书导入；
+#   - fnpack 打包时自动生成 META-INF/{signature.json,checksums.json,developer.crt}，
+#     不需要手工创建或修改。
+# 签名覆盖包内每个文件的 sha256（checksums.json）与该清单的 RSA-SHA256 签名，
+# 所以**打包后改写归档 = 签名作废**：补可执行位、删包内文件、重压 app.tgz 都不行
+# （应用中心会判「安装文件校验失败」）。这条约束决定了下面的 Windows 分支。
+SIGNATURE_DIR = "META-INF"
+SIGNATURE_FILES = ("signature.json", "checksums.json", "developer.crt")
+# CI 用 secrets 写两个临时文件，再把路径放进这两个环境变量（语义与 --key/--cert 相同）
+SIGNING_ENV = ("FNPACK_KEY", "FNPACK_CRT")
+# 证书到期前多少天开始告警。证书一年有效，过期后旧包不能提交上架，而
+# "构建全绿、上架被拒"是最难查的一类失败，所以提前在构建日志里喊出来。
+CERT_EXPIRY_WARN_DAYS = 30
+
+
+def _fnpack_output(fnpack_bin, *args):
+    """跑一条 fnpack 子命令，返回 stdout+stderr（失败不抛，调用方自己判）。"""
+    try:
+        proc = subprocess.run([str(fnpack_bin), *args],
+                              capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (proc.stdout or "") + (proc.stderr or "")
+
+
+def fnpack_supports_signing(fnpack_bin):
+    """fnpack 1.3.x 才有签名参数；1.2.x 既不签名也不认 --nosign。"""
+    help_text = _fnpack_output(fnpack_bin, "build", "--help")
+    return "--nosign" in help_text and "--key" in help_text
+
+
+def parse_cert_status(text):
+    """解析 `fnpack cert status` 的可读输出。
+
+    返回 dict(ready, subject, not_after, fingerprint, cert_file, raw)：
+      ready       -- 是否已导入可用证书（输出里出现 ready）
+      not_after   -- 到期日（datetime.date），解析不出来为 None
+      fingerprint -- 证书 SHA256 指纹，去掉冒号转小写（与 PEM 解出的 DER 摘要对齐）
+    刻意不引入密码学库：解析的是 fnpack 自己的输出，字段缺失就退化成 None，
+    证书有效性的判定仍由 fnpack 在 import/build 时负责。
+    """
+    info = {"ready": False, "subject": "", "not_after": None,
+            "fingerprint": "", "cert_file": "", "raw": text}
+    low = (text or "").lower()
+    # 1.3.4 未导入证书时输出 "Developer certificate is not configured."；
+    # 同时防一手 "not ready" 之类措辞，避免把"没准备好"误判成 ready。
+    if "ready" not in low or "not configured" in low or "not ready" in low:
+        return info
+    info["ready"] = True
+
+    m = re.search(r"(?m)^\s*CN:\s*(.+?)\s*$", text)
+    if m:
+        info["subject"] = m.group(1)
+    m = re.search(r"(?m)^\s*Not After:\s*(\d{4}-\d{2}-\d{2})", text)
+    if m:
+        try:
+            info["not_after"] = date.fromisoformat(m.group(1))
+        except ValueError:
+            info["not_after"] = None
+    m = re.search(r"(?m)^\s*SHA256:\s*([0-9A-Fa-f:]{40,})", text)
+    if m:
+        info["fingerprint"] = m.group(1).replace(":", "").lower()
+    m = re.search(r"(?m)^\s*Cert:\s*(.+?)\s*$", text)
+    if m:
+        info["cert_file"] = m.group(1)
+    return info
+
+
+def read_local_cert(fnpack_bin):
+    """读本机 `fnpack cert import` 导入的证书状态。"""
+    return parse_cert_status(_fnpack_output(fnpack_bin, "cert", "status"))
+
+
+def import_signing_material(fnpack_bin, key_path, cert_path):
+    """把私钥/证书导入本机 fnpack 证书库（等价于手动跑一次 fnpack cert import）。
+
+    统一走"导入 + 读 status"，而不是给 build 传 --key/--cert：导入后
+    `fnpack cert status` 会给出主体、到期日、指纹，构建时才能据此告警；否则得
+    自己解析 X.509，白白多一层依赖。导入是覆盖式、幂等的，CI 里也在临时 $HOME
+    下做，没有副作用。
+    """
+    log("==> 导入开发者证书（fnpack cert import）...")
+    out = _fnpack_output(fnpack_bin, "cert", "import",
+                         "-key", str(key_path), "-crt", str(cert_path))
+    info = read_local_cert(fnpack_bin)
+    if not info["ready"]:
+        log("错误: 证书导入失败，fnpack 输出如下：")
+        log((out or "").strip() or "(无输出)")
+        sys.exit(2)
+    return info
+
+
+def resolve_signing(fnpack_bin, mode="auto", key_arg=None, cert_arg=None):
+    """决定这次打包签不签名，返回 dict(args, signed, reason, cert)。
+
+    mode:
+      auto   -- 有可用证书就签（默认）；没有就退回 --nosign 并说明原因
+      sign   -- 必须签，否则报错退出（发布前用它，避免"以为签了其实没签"）
+      nosign -- 明确不签，仅本地调试用
+    key_arg/cert_arg 缺省时读环境变量 FNPACK_KEY / FNPACK_CRT（CI 把 secrets
+    写成临时文件后指过来）；给了就先导入本机证书库，再用它签名。
+    """
+    if not fnpack_supports_signing(fnpack_bin):
+        if mode == "sign":
+            log(f"错误: 当前 fnpack（{FNPACK_VERSION}）不支持签名参数，无法出签名包")
+            sys.exit(2)
+        return {"args": [], "signed": False, "cert": None,
+                "reason": "该 fnpack 版本没有签名功能，产物必然未签名"}
+
+    key_arg = (key_arg or os.environ.get(SIGNING_ENV[0], "")).strip()
+    cert_arg = (cert_arg or os.environ.get(SIGNING_ENV[1], "")).strip()
+    if bool(key_arg) != bool(cert_arg):
+        log("错误: 私钥与证书必须成对提供（--key/--cert 或环境变量 "
+            + " / ".join(SIGNING_ENV) + "）")
+        sys.exit(2)
+
+    if key_arg and cert_arg:
+        for label, path in (("私钥", key_arg), ("证书", cert_arg)):
+            if not Path(path).is_file():
+                log(f"错误: {label}文件不存在: {path}")
+                sys.exit(2)
+        cert = import_signing_material(fnpack_bin, key_arg, cert_arg)
+    else:
+        cert = read_local_cert(fnpack_bin)
+
+    if mode == "nosign":
+        return {"args": ["--nosign"], "signed": False, "cert": cert,
+                "reason": "显式 --nosign：产物不带签名，仅本地调试（应用中心拒收）"}
+
+    if not cert["ready"]:
+        if mode == "sign":
+            log("错误: 要求签名，但本机没有可用的开发者证书。")
+            log("      先到开发者中心申请证书（上传 CSR 换 developer.crt），再执行：")
+            log("        fnpack cert import -key <developer.key> -crt <developer.crt>")
+            log("      或给 build.py 传 --key/--cert，或把路径写进环境变量 "
+                + " / ".join(SIGNING_ENV) + "。")
+            sys.exit(2)
+        return {"args": ["--nosign"], "signed": False, "cert": cert,
+                "reason": "本机未导入开发者证书 → 退回未签名包（要上架请先 fnpack cert import）"}
+
+    if get_platform() == "windows":
+        # 已签名就不能再改归档，而 Windows 上 fnpack 写的是 0666：自带运行时
+        # app/python/bin/python3 没有可执行位，装到 NAS 上 cmd/lib.sh 的 [ -x ]
+        # 探测会失败（包能装、起不来）；补可执行位又会改变 app.tgz 的 sha256、
+        # 让签名作废。两个约束互斥，所以签名包只能在 Linux/macOS（CI）上出。
+        if mode == "sign":
+            if os.environ.get("FNPACK_ALLOW_WINDOWS_SIGN") != "1":
+                log("错误: Windows 上打不出可用的签名包。")
+                log("      原因：签名覆盖包内每个文件的 sha256，签完不能再改归档；而 fnpack")
+                log("      在 Windows 上把文件写成 0666，app/python/bin/python3 没有可执行位，")
+                log("      NAS 上 cmd/lib.sh 的 [ -x ] 探测会失败（能装、起不来）；补可执行位")
+                log("      又会破坏签名。请在 Linux 上构建：CI（ubuntu runner）或 WSL，")
+                log("      命令与本地完全一致。若只想验证签名链路，设 FNPACK_ALLOW_WINDOWS_SIGN=1。")
+                sys.exit(2)
+            log("警告: FNPACK_ALLOW_WINDOWS_SIGN=1 —— 在 Windows 上强行签名。")
+            log("      该包内文件为 0666、缺可执行位，只能用于验证签名链路，别安装、别提交。")
+            return {"args": [], "signed": True, "cert": cert,
+                    "reason": "Windows 强制签名（FNPACK_ALLOW_WINDOWS_SIGN=1，产物不可安装）"}
+        return {"args": ["--nosign"], "signed": False, "cert": cert,
+                "reason": "Windows 上 fnpack 写 0666，签名包会缺可执行位 → 退回未签名包"
+                          "（发布/送审请在 Linux 或 CI 构建）"}
+
+    return {"args": [], "signed": True, "cert": cert,
+            "reason": "使用本机已导入的开发者证书签名"}
+
+
+def _pem_der_sha256(pem_bytes):
+    """证书 PEM 的 DER 摘要（等于 `fnpack cert status` 里的 SHA256 指纹）。"""
+    body = b"".join(line for line in pem_bytes.splitlines()
+                    if not line.startswith(b"-----"))
+    return hashlib.sha256(base64.b64decode(body)).hexdigest()
+
+
+def inspect_fpk(fpk_path):
+    """检查 .fpk 里的签名与校验清单，返回 dict(signed, problems, cert_sha256, files)。
+
+    - 三件套齐全才算签名包；
+    - checksums.json 里每个文件的 sha256 与实际内容逐个比对（签名签的就是这些
+      哈希，任何"打包后改归档"的后处理都会在这里露馅）；
+    - 不校验 RSA 签名本身：那需要复刻 fnpack 的签名载荷规范，构建脚本不该复制
+      一份官方实现，真正的验签交给应用中心/开发者中心。
+    """
+    result = {"signed": False, "problems": [], "cert_sha256": "", "files": 0}
+    try:
+        with tarfile.open(fpk_path, "r:gz") as tar:
+            members = {m.name: m for m in tar.getmembers()}
+            if f"{SIGNATURE_DIR}/signature.json" not in members:
+                return result
+            result["signed"] = True
+            missing = [f for f in SIGNATURE_FILES
+                       if f"{SIGNATURE_DIR}/{f}" not in members]
+            if missing:
+                result["problems"].append(
+                    "签名文件不全，缺 "
+                    + ", ".join(f"{SIGNATURE_DIR}/{f}" for f in missing))
+                return result
+
+            cert_pem = tar.extractfile(f"{SIGNATURE_DIR}/developer.crt").read()
+            result["cert_sha256"] = _pem_der_sha256(cert_pem)
+            signature = json.loads(
+                tar.extractfile(f"{SIGNATURE_DIR}/signature.json").read())
+            if (signature.get("certificate_sha256") or "").lower() != result["cert_sha256"]:
+                result["problems"].append(
+                    "signature.json 记录的证书指纹与包内 developer.crt 不一致")
+
+            checksums = json.loads(
+                tar.extractfile(f"{SIGNATURE_DIR}/checksums.json").read())
+            for item in checksums.get("files", []):
+                name = item.get("path", "")
+                want = (item.get("sha256") or "").lower()
+                member = members.get(name)
+                if member is None:
+                    result["problems"].append(f"checksums.json 列了 {name}，包里却没有")
+                    continue
+                digest = hashlib.sha256()
+                stream = tar.extractfile(member)
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                result["files"] += 1
+                if digest.hexdigest() != want:
+                    result["problems"].append(
+                        f"{name} 的 sha256 与 checksums.json 不符（打包后被改过）")
+    except (OSError, tarfile.TarError, ValueError) as exc:
+        result["problems"].append(f"解包 .fpk 失败: {exc}")
+    return result
+
+
+def check_bundled_runtime_exec(fpk_path):
+    """自带解释器在包里必须真的可执行；返回问题描述，没问题返回空串。
+
+    专拦"Windows 上构建的包"：文件是 0666，能装不能跑（cmd/lib.sh 用 [ -x ]
+    探测 app/python/bin/python3）。正常 Linux 构建是 0755，通过。
+    """
+    try:
+        with tarfile.open(fpk_path, "r:gz") as outer:
+            inner = outer.extractfile("app.tgz")
+            if inner is None:
+                return "包内没有 app.tgz"
+            with tarfile.open(fileobj=inner, mode="r|gz") as app:
+                for member in app:
+                    if member.name == "python/bin/python3":
+                        if not member.mode & 0o111:
+                            return (f"app/python/bin/python3 权限为 {oct(member.mode)}，"
+                                    f"缺可执行位（应用装上也起不来）")
+                        return ""
+    except (OSError, tarfile.TarError) as exc:
+        return f"检查自带解释器失败: {exc}"
+    return "包内找不到 app/python/bin/python3"
+
+
+def report_signing(fpk_path, signing, include_runtime):
+    """构建产物出炉后复核签名，把证书主体/到期日写进日志；不合规就退非零。"""
+    info = inspect_fpk(fpk_path)
+    problems = list(info["problems"])
+    cert = signing.get("cert") or {}
+
+    if signing["signed"]:
+        if not info["signed"]:
+            problems.append("要求签名，但包内没有 META-INF/signature.json")
+        elif cert.get("fingerprint") and info["cert_sha256"] != cert["fingerprint"]:
+            problems.append("包内签名证书与本次使用的开发者证书不是同一张")
+    elif info["signed"]:
+        log("注意: 本应未签名，但包里带了 META-INF 签名（检查 --nosign 是否生效）")
+
+    if info["signed"]:
+        log(f"==> 签名检查: META-INF 三件套齐全，{info['files']} 个文件的 sha256 "
+            f"与 checksums.json 一致")
+        log(f"    签名证书  : {cert.get('subject') or '（未知，见 fnpack cert status）'}")
+        not_after = cert.get("not_after")
+        if not_after:
+            left = (not_after - date.today()).days
+            log(f"    证书到期  : {not_after}（剩 {left} 天）")
+            if left < 0:
+                problems.append("开发者证书已过期，签名包不能提交应用中心")
+            elif left <= CERT_EXPIRY_WARN_DAYS:
+                log(f"警告: 开发者证书只剩 {left} 天。到期前请到开发者中心重新签发"
+                    f"（新私钥 + 新 CSR → 新证书 → fnpack cert import），"
+                    f"过期后旧证书签的包不能提交上架。")
+    else:
+        log("==> 签名检查: 未签名包 —— 只能手动安装，不能提交应用中心上架")
+
+    # Windows 产物不做可执行位检查：已知是 0666，resolve_signing 已在签名路径拦住
+    if include_runtime and get_platform() != "windows":
+        problem = check_bundled_runtime_exec(fpk_path)
+        if problem:
+            problems.append(problem)
+
+    if problems:
+        log("")
+        log("!!! 签名/产物检查未通过 !!!")
+        for item in problems:
+            log("  - " + item)
+        sys.exit(1)
+
+
+def build_fpk(fnpack_bin, include_runtime, target_arch=None,
+              signing_mode="auto", sign_key=None, sign_cert=None):
+    """在 .local-build/pkg/ 下调用 fnpack 打包，产物输出到项目根。
+
+    返回 dict(path, signed, cert)：签名与否由 resolve_signing() 决定，构建完还会
+    用 report_signing() 复核包内签名，避免"以为签了其实没签"。
+    """
     pkg = prepare_pkg(include_runtime, target_arch)
-    log("==> 打包 ...")
-    # 1.3.3 起 fnpack 默认用开发者证书签名，未导入证书时直接报
-    # "Developer certificate is not configured" 并失败。本包的发布渠道是
-    # GitHub Releases + 应用中心手动安装（不上架商店），CI 也不该持有开发者私钥，
-    # 所以固定 --nosign：产物与 1.2.3 时代一致（无 META-INF 签名），手动安装时
-    # 系统会提示"未经验证应用安全提示"，属预期行为。
-    # 若将来要上架应用中心：先 fnpack cert import 导入证书，再去掉 --nosign
-    # （或改成 --key/--cert 指向 CI secrets 里的签名材料）。
-    #
+    signing = resolve_signing(fnpack_bin, signing_mode, sign_key, sign_cert)
+    log(f"==> 打包（{'签名' if signing['signed'] else '未签名'}: {signing['reason']}）")
     # fnpack 会在系统临时目录里解包并重打 app.tgz（失败时还会留下 fnpack.build-*
     # 垃圾）。这里把 TMP 指到 .local-build/tmp：
     #   1. 所有构建中间产物收敛在 .local-build（与"项目根不残留"的约定一致），
@@ -1286,8 +1695,8 @@ def build_fpk(fnpack_bin, include_runtime, target_arch=None):
     tmp_dir = BUILD_DIR / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, TMP=str(tmp_dir), TEMP=str(tmp_dir), TMPDIR=str(tmp_dir))
-    result = subprocess.run([str(fnpack_bin), "build", "--nosign", "."],
-                            cwd=str(pkg), env=env)
+    cmd = [str(fnpack_bin), "build", *signing["args"], "."]
+    result = subprocess.run(cmd, cwd=str(pkg), env=env)
     if result.returncode != 0:
         log("fnpack build 失败")
         sys.exit(result.returncode)
@@ -1300,9 +1709,13 @@ def build_fpk(fnpack_bin, include_runtime, target_arch=None):
     else:
         log("未找到构建产物 moviepilot.fpk")
         sys.exit(1)
-    # 清理组装目录
+    # 复核签名 + 自带解释器可执行位：产物已经出炉，但"签了没签"「装了能不能跑」
+    # 必须在这里判定，否则会在上架审核或真机上才暴露。中间目录先清掉 —— 复核只需要
+    # 最终产物，失败时（sys.exit）也不该在项目里留一份 pkg/ 垃圾。
     if PKG_DIR.exists():
         shutil.rmtree(PKG_DIR, ignore_errors=True)
+    report_signing(out, signing, include_runtime)
+    return {"path": out, "signed": signing["signed"], "cert": signing.get("cert") or {}}
 
 
 def main():
@@ -1324,6 +1737,18 @@ def main():
                              "默认关闭 —— MoviePilot 有 anitopy、pinyin2hanzi 等"
                              "纯 Python 的 sdist-only 依赖，禁止构建会直接解析失败。"
                              "原生扩展的 glibc 风险由 _audit_source_builds 审计兜底")
+    sign_group = parser.add_mutually_exclusive_group()
+    sign_group.add_argument("--sign", dest="signing", action="store_const", const="sign",
+                            help="必须用开发者证书签名（没有可用证书就报错退出）。"
+                                 "提交应用中心上架必须用签名包，发布前建议显式加上")
+    sign_group.add_argument("--nosign", dest="signing", action="store_const", const="nosign",
+                            help="不签名，仅本地调试；官方明确 --nosign 包不能提交上架")
+    parser.set_defaults(signing="auto")
+    parser.add_argument("--key", default=None, metavar="PATH",
+                        help="开发者私钥路径（缺省读环境变量 FNPACK_KEY）。"
+                             "不给时用本机 fnpack cert import 已导入的证书")
+    parser.add_argument("--cert", default=None, metavar="PATH",
+                        help="开发者证书路径（缺省读环境变量 FNPACK_CRT）。与 --key 成对使用")
     args = parser.parse_args()
 
     target_arch = resolve_target_arch(args.arch)
@@ -1364,13 +1789,21 @@ def main():
             log("")
 
     fnpack_bin = ensure_fnpack(args.force)
-    build_fpk(fnpack_bin, args.with_runtime, target_arch)
+    built = build_fpk(fnpack_bin, args.with_runtime, target_arch,
+                      args.signing, args.key, args.cert)
 
     log("")
     log("==> 构建结论")
     log(f"    目标架构     : {target_arch or '未指定（保留全部 sites 变体）'}")
+    if target_arch:
+        log(f"    包内 platform: {PLATFORM_BY_ARCH[target_arch]}（按目标架构 {target_arch} 填写）")
+    else:
+        log("    包内 platform: 保持 manifest 原值（未判定目标架构，仅本地试装）")
     log(f"    自带运行时   : {'是（CPython ' + PYTHON_FULL_VERSION + ' + 全部依赖）' if runtime_bundled else '否（安装时需联网装依赖）'}")
     log(f"    依赖清单     : {'app/mp/requirements.lock.txt' if (BUILD_DIR / 'requirements.lock.txt').exists() else '未生成'}")
+    log(f"    签名         : {'是（开发者证书签名，可提交应用中心）' if built['signed'] else '否（未签名包，不能提交上架）'}")
+    if built["signed"] and built["cert"].get("not_after"):
+        log(f"    证书到期     : {built['cert']['not_after']}")
 
 
 if __name__ == "__main__":

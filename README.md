@@ -169,6 +169,8 @@ ${TRIM_PKGVAR}/plugins_src/          # 真实插件源码（不随应用包替�
 python build.py                       # 下载源码 + 前端并打包
 python build.py --with-runtime        # 自带 CPython 3.14 + 全部依赖（仅 Linux/macOS，推荐）
 python build.py --with-runtime --no-build   # 严格模式：禁止源码构建，只用预编译 wheel
+python build.py --with-runtime --sign # 必须用开发者证书签名（上架应用中心用这个）
+python build.py --nosign              # 明确不签名（仅本地调试）
 python build.py --force               # 强制重新下载外部资源
 python build.py --clean               # 构建前清理 .local-build
 python build.py --arch arm64          # 显式声明目标架构
@@ -183,9 +185,69 @@ python build.py --skip-mp / --skip-fe # 跳过下载后端 / 前端
 
 - **只构建当前上游版本**：`build.py` 的 `UPSTREAM_TAG` 钉死上游 tag，同一次构建结果可复现；升级上游就是改这一个常量（`tools/bump_upstream.py` 自动改并同步 `manifest`）
 - **版本号 = 上游 tag**（去前导 `v`）：上游 `v3.0.10-1` → 应用版本 `3.0.10-1`，git tag 同名
-- **fnpack 钉在 1.3.4**（`build.py` 的 `FNPACK_VERSION`，缓存二进制会自动校验版本并重下）；1.3.3 起打包默认要求开发者证书签名，本仓库走 GitHub Releases 手动安装，打包固定 `--nosign`，安装时会提示「未经验证应用安全提示」。要出签名包需先 `fnpack cert import` 导入证书，再去掉该参数
+- **包内 `platform` 随架构填写**：`--arch amd64` 的包写 `platform = x86`、`--arch arm64` 写 `platform = arm`（只改 `.local-build/pkg` 里的副本，仓库 `manifest` 保持 `all` 不变）。应用自带按架构编译的运行时与原生依赖，一份包实际只支持一种架构；声明 `all` 会让审核侧误以为一份包同时兼容 x86/arm（官方 FAQ 明确：填 `all` 不会让应用自动兼容两种架构），所以 CI 还会解包核对这一行与 matrix 架构一致
+- **fnpack 钉在 1.3.4**（`build.py` 的 `FNPACK_VERSION`，缓存二进制会自动校验版本并重下）。1.3.3 起上架必须用开发者证书签名，`build.py` 按「有没有可用证书」自动决定签名还是 `--nosign`（详见下面的「签名打包」）
 - **manifest 的 `changelog` 只保留当前版本一条**，每次跟进整条替换；Release 正文只取「版本号 + 第 1 条」
 - 打 tag 前须先同步 `manifest` 的 `version`，CI 会校验二者一致，不一致直接失败
+
+### 签名打包（提交应用中心上架必需）
+
+fnOS 应用中心只收**用当前开发者证书签名**的 `.fpk`：官方明确 `--nosign` 包仅用于本地调试，
+无签名 / 证书无效 / 证书不属于当前开发者的包都会被拒。`build.py` 的判定规则：
+
+| 情况 | 行为 |
+|------|------|
+| 本机已 `fnpack cert import` 导入证书 | 自动签名（默认），构建后复核 `META-INF/` 三件套与每个文件的 sha256 |
+| 带 `--sign` | 必须签名，拿不到可用证书就报错退出（发布前建议显式加，避免「以为签了其实没签」） |
+| 带 `--nosign`，或本机没有证书 | 出未签名包，日志明确写「不能提交上架」 |
+| 带 `--key` / `--cert`（或环境变量 `FNPACK_KEY` / `FNPACK_CRT` 指路径） | 先 `fnpack cert import` 再签名，CI 走这条 |
+| Windows 上要求签名 | 直接拒绝并说明原因（见下） |
+
+```bash
+# 本机（Linux/macOS）：导入一次，之后 build 自动签名
+fnpack cert import -key developer.key -crt developer.crt
+python build.py --with-runtime --arch amd64 --sign
+
+# 不导入证书，直接指定材料（CI 的写法；也接受 --key / --cert 参数）
+FNPACK_KEY=$PWD/developer.key FNPACK_CRT=$PWD/developer.crt \
+  python build.py --with-runtime --arch amd64 --sign
+```
+
+> **签名包只能在 Linux/macOS 上构建。** 签名覆盖包内每个文件的 sha256，签完再改归档就
+> 作废；而 fnpack 在 Windows 上把文件写成 `0666`，自带运行时 `app/python/bin/python3`
+> 没有可执行位（`cmd/lib.sh` 用 `[ -x ]` 探测它），装到 NAS 上能装不能跑。补可执行位又会
+> 改掉 `app.tgz` 的 sha256 —— 两个约束互斥，所以 Windows 本地构建固定出未签名包，要签名包
+> 请走 CI 或 WSL（命令完全一致）。`FNPACK_ALLOW_WINDOWS_SIGN=1` 只是验证签名链路的逃生舱，
+> 产物别安装、别提交。
+
+### 在 GitHub 上启用签名（一次配置）
+
+1. 仓库 → **Settings → Secrets and variables → Actions → New repository secret**，加两个
+   repository secret：
+   - `FNPACK_KEY`：`developer.key` 全文，含 `-----BEGIN PRIVATE KEY-----` 与 `-----END PRIVATE KEY-----`
+   - `FNPACK_CRT`：`developer.crt` 全文，含 `-----BEGIN CERTIFICATE-----` 与 `-----END CERTIFICATE-----`
+
+   原样粘贴，不要加引号、不要改行尾（前缀 `*_PEM` 只是 workflow 内部的变量名）。装过 `gh` 的话可以一条命令录入：
+
+   ```bash
+   gh secret set FNPACK_KEY < D:\fnos\signing\developer.key
+   gh secret set FNPACK_CRT < D:\fnos\signing\developer.crt
+   ```
+
+2. workflow 把两个 secret 写到 `$RUNNER_TEMP/signing/`（`umask 077`，job 结束随 runner 销毁），
+   再交给 `build.py --sign`，产物带 `META-INF/signature.json` / `checksums.json` / `developer.crt`。
+   **证书不要放进 `actions/cache`**：cache 作用域比 secrets 宽，公开仓库里等于泄露私钥，而且不可撤销。
+
+3. 缺 secret 时的行为分两种：推 `v*` tag 的**发布构建直接失败**（应用中心不收未签名包，不能发一个
+   没法上架的 Release）；手动 `workflow_dispatch` 才允许退化成未签名包并打 `::warning::`，用于本地验证。
+
+4. 验证一次：Actions → Build and Release → **Run workflow**（选 amd64 即可），日志里应能看到
+   `==> 导入开发者证书（fnpack cert import）`、`==> 签名检查: META-INF 三件套齐全`、
+   `Verify signature inside .fpk` 三个标记，最后 `构建结论` 的 `签名` 行是「是」。
+
+证书一年有效（`fnpack cert status` 可看到期日；构建日志在剩余 30 天内会告警）。到期或注销后
+到开发者中心重新签发（新私钥 + 新 CSR → 新证书 → 更新上面两个 secret），旧证书签的包不能
+再提交。
 
 ## CI
 
@@ -194,7 +256,7 @@ python build.py --skip-mp / --skip-fe # 跳过下载后端 / 前端
 | `.github/workflows/check-upstream.yml` | 检查上游新版本 → 改 pin/manifest → 提交 → 打 tag → 派发构建 | 每周二 11:23（北京时间）或手动 |
 | `.github/workflows/build-and-release.yml` | 分架构（`amd64` / `arm64`）打包并创建 Release | 上面派发、push `v*` tag、手动 |
 
-产物命名 `moviepilot-<version>-<arch>.fpk`。构建后校验包内 `app/python/bin/python3` 存在，并抽查 `fastapi/uvicorn/sqlalchemy/pydantic_core/orjson`。
+产物命名 `moviepilot-<version>-<arch>.fpk`。构建后校验包内 `app/python/bin/python3` 存在，抽查 `fastapi/uvicorn/sqlalchemy/pydantic_core/orjson`，核对包内 `manifest` 的 `platform` 与架构一致（`amd64` → `x86`、`arm64` → `arm`），并在配了 `FNPACK_KEY` / `FNPACK_CRT` 时确认产物带 `META-INF/` 签名（`build.py` 与 workflow 各验一次）。没有这两个 secret 时产物是未签名包，workflow 会打 `::warning::` 提示不能提交上架。
 
 > 本仓库约定：用内置 `GITHUB_TOKEN` 推的 tag **不会触发其它 workflow**，所以「改完 pin 打 tag」后由 `check-upstream.yml` 显式 `workflow_dispatch` 派发构建，而不是等 tag 触发。
 
@@ -207,6 +269,8 @@ python tools/resources_smoke.py
 python tools/plugins_smoke.py     # 插件源码持久化（软链不受装包/自更新影响）
 python tools/supervisor_smoke.py
 python tools/pkgsize_smoke.py
+python tools/platform_smoke.py    # 包内 manifest platform 按架构填写（含 CI 核对契约）
+python tools/signing_smoke.py     # 开发者证书签名：决策规则、签名包完整性、CI 契约
 python tools/cmd_env_smoke.py     # 需 bash
 python tools/polyfill_smoke.py    # 需 node，缺失则 SKIP
 python tools/autologin_smoke.py   # 网关免登录：起真实 node 前端服务 + 网关代理做端到端（需 node）

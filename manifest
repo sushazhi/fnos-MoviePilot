@@ -4,6 +4,11 @@ display_name          = MoviePilot
 desc                  = <b>NAS 媒体库自动化管理工具</b>，支持订阅、搜索、下载、媒体整理与刮削、媒体库刷新及消息通知等核心自动化流程。<br><br>🎬 <b>原生应用：</b>内置 Python 后端与 Web 前端，前后端运行于本地，通过 fnOS 统一网关嵌入桌面访问。
 
 # 系统要求
+# platform 表示「这一份包」支持的架构，取值只有 x86 / arm / all（不填时按 x86）。
+# build.py 组装包时会按 --arch 把 pkg 副本里的这一行改写成 x86 或 arm，仓库里的
+# 这份只作为「无法判定目标架构」（Windows 本地构建）时的缺省：那种包保留全部
+# sites 变体、且不含自带运行时，仅用于本地试装；发布/送审的分架构包始终只声明
+# 自己那一种架构（CI 也会解包核对，见 .github/workflows/build-and-release.yml）。
 platform              = all
 os_min_version        = 1.1.3104
 source                = thirdparty

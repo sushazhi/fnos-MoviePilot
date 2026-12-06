@@ -82,6 +82,36 @@ jobs:
           fi
           echo "tag 与 manifest 版本一致: v${APP_VERSION}"
 
+      - name: Prepare developer certificate (signing)
+        # 上架应用中心必须提交用当前开发者证书签名的 .fpk（官方口径：--nosign 包只能
+        # 本地调试，开发者中心不收）。证书只能由使用它的 job 现场从 Secrets 取：
+        # Secrets 作用域比 actions/cache 窄得多，把私钥放进 cache 在公开仓库里等于泄露，
+        # 而且 cache 不可撤销。这里写到 $RUNNER_TEMP，job 结束随 runner 销毁。
+        env:
+          FNPACK_KEY_PEM: ${{ secrets.FNPACK_KEY }}
+          FNPACK_CRT_PEM: ${{ secrets.FNPACK_CRT }}
+        run: |
+          if [ -z "$FNPACK_KEY_PEM" ] || [ -z "$FNPACK_CRT_PEM" ]; then
+            # 发布构建（推 v* tag）必须带签名：应用中心不收 --nosign 包，缺证书时
+            # 失败要发生在打包之前，而不是发完 Release 才发现上架材料没法用。
+            # 手动 workflow_dispatch 常用于本地验证，允许退回未签名包并告警。
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::发布构建（$GITHUB_REF）必须带开发者证书签名，但仓库 Secrets 里没有 FNPACK_KEY / FNPACK_CRT。请先配置这两个 secret，或用 workflow_dispatch 手动构建未签名包做验证。"
+              exit 1
+            fi
+            echo "::warning::未配置 FNPACK_KEY / FNPACK_CRT，本次产物不带签名：能手动安装，不能提交应用中心上架"
+            echo "SIGNED_PACKAGE=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          umask 077
+          SIG_DIR="$RUNNER_TEMP/signing"
+          mkdir -p "$SIG_DIR"
+          printf '%s\n' "$FNPACK_KEY_PEM" > "$SIG_DIR/developer.key"
+          printf '%s\n' "$FNPACK_CRT_PEM" > "$SIG_DIR/developer.crt"
+          echo "FNPACK_KEY=$SIG_DIR/developer.key" >> "$GITHUB_ENV"
+          echo "FNPACK_CRT=$SIG_DIR/developer.crt" >> "$GITHUB_ENV"
+          echo "SIGNED_PACKAGE=1" >> "$GITHUB_ENV"
+
       - name: Build .fpk (with bundled Python 3.14 runtime)
         # --with-runtime 会：
         #   1. 下载 astral-sh/python-build-standalone 的可重定位 CPython 3.14.8
@@ -96,8 +126,12 @@ jobs:
         # 在 ubuntu runner 上构建，架构与目标 NAS 一致（arm64/amd64）；
         # --arch 显式声明目标架构，据此裁剪 sites 原生变体（只保留匹配的那一个）。
         # build.py 自动在 .local-build/pkg 组装干净目录树再打包。
+        # 上一步备好证书时加 --sign：严格要求签名，证书不可用就直接失败，
+        # 不静默退回未签名包（否则发完版才发现上架材料没有签名）。
         run: |
-          python build.py --with-runtime --arch ${{ matrix.arch }}
+          SIGN_FLAG=""
+          if [ "${SIGNED_PACKAGE:-0}" = "1" ]; then SIGN_FLAG="--sign"; fi
+          python build.py --with-runtime --arch ${{ matrix.arch }} $SIGN_FLAG
 
           if [ ! -f "moviepilot-${APP_VERSION}.fpk" ]; then
             echo "ERROR: fnpack did not generate moviepilot-${APP_VERSION}.fpk"
@@ -112,7 +146,19 @@ jobs:
           echo "Created package: ${PACKAGE_NAME}"
           ls -lh "${PACKAGE_NAME}"
 
-      - name: Verify bundled runtime inside .fpk
+      - name: Verify signature inside .fpk
+        # build.py 已经复核过签名与 checksums，这里再独立验一遍，确保「要签名的时候
+        # 一定有签名」（防止将来有人把 --sign 去掉又恰好有别的地方漏判）。
+        if: env.SIGNED_PACKAGE == '1'
+        run: |
+          if ! tar -tzf "${PACKAGE_NAME}" | grep -qx 'META-INF/signature.json'; then
+            echo "::error::要求签名，但 ${PACKAGE_NAME} 里没有 META-INF/signature.json"
+            exit 1
+          fi
+          echo "META-INF:"
+          tar -tzf "${PACKAGE_NAME}" | grep '^META-INF/'
+
+      - name: Verify bundled runtime and platform inside .fpk
         # 回归护栏：防止再次出现「CI 全绿但包里没有依赖」的静默失败。
         # .fpk 是 gzip tar，内含 app.tgz，需要嵌套解开检查。
         # 校验方式刻意用"实际执行包里的解释器 + importlib.metadata"而不是 ls 通配：
@@ -123,6 +169,22 @@ jobs:
           tar -xzf "${PACKAGE_NAME}" -C "$WORK"
           mkdir -p "$WORK/app"
           tar -xzf "$WORK/app.tgz" -C "$WORK/app"
+
+          # 分架构包的 platform 声明必须与本次架构一致（amd64 -> x86、arm64 -> arm）。
+          # 声明 all 或另一架构，审核侧会按错误的适用范围理解这份包（官方 FAQ：
+          # all 不会让应用自动兼容两种架构），装机时应用中心也不会按真实架构筛选。
+          if [ ! -f "$WORK/manifest" ]; then
+            echo "ERROR: 包内缺少 manifest"
+            exit 1
+          fi
+          EXPECTED_PLATFORM=$([ "${{ matrix.arch }}" = "arm64" ] && echo arm || echo x86)
+          ACTUAL_PLATFORM=$(grep -E '^[[:space:]]*platform[[:space:]]*=' "$WORK/manifest" \
+            | head -n1 | sed 's/^[^=]*=[[:space:]]*//' | tr -d '[:space:]"')
+          if [ "$ACTUAL_PLATFORM" != "$EXPECTED_PLATFORM" ]; then
+            echo "::error::包内 manifest platform=${ACTUAL_PLATFORM:-<缺失>}，应为 ${EXPECTED_PLATFORM}（${{ matrix.arch }}）"
+            exit 1
+          fi
+          echo "manifest platform: ${ACTUAL_PLATFORM}"
 
           PY="$WORK/app/python/bin/python3"
           if [ ! -x "$PY" ]; then
