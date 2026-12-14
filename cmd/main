@@ -16,12 +16,11 @@ BIN_DIR="${TRIM_APPDEST}/bin"
 FRONTEND_DIR="${TRIM_APPDEST}/frontend"
 CONFIG_DIR="${TRIM_PKGVAR}/config"
 
-# 运行时解析：优先构建时打包的自带 Python 3.14（app/python），其次历史版本的
-# venv，最后安装时在线创建的 venv。lib.sh 缺失（异常安装）时退回内联判断，
+# 运行时解析：优先使用持久化独立 venv；旧版 app/python 运行时仍可兼容。lib.sh 缺失（异常安装）时退回内联判断，
 # 保证本脚本自身仍可用。
 if command -v mp_runtime_dir >/dev/null 2>&1; then
     VENV_DIR="$(mp_runtime_dir || echo "${TRIM_PKGVAR}/venv")"
-    PYTHON_BIN="$(mp_any_python || echo "/var/apps/python312/target/bin/python3")"
+    PYTHON_BIN="$(mp_any_python || echo "/var/apps/python314/target/bin/python3")"
     APP_PYTHON="$(mp_app_python || echo "${VENV_DIR}/bin/python")"
 else
     if [ -x "${TRIM_APPDEST}/python/bin/python3" ]; then
@@ -31,7 +30,7 @@ else
     else
         VENV_DIR="${TRIM_PKGVAR}/venv"
     fi
-    PYTHON_BIN="/var/apps/python312/target/bin/python3"
+    PYTHON_BIN="/var/apps/python314/target/bin/python3"
     # 自带运行时与 venv 的差异：前者同时有 bin/python3 与 bin/python，后者通常
     # 只有 bin/python3（python3 -m venv 在部分版本不建 bin/python）。
     if [ -x "${VENV_DIR}/bin/python3" ]; then
