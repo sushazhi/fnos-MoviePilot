@@ -337,23 +337,25 @@ EOF
 # ---------------------------------------------------------------------------
 # Python 运行时解析
 # ---------------------------------------------------------------------------
-# 三种运行时，按优先级：
-#   1. ${TRIM_APPDEST}/python —— 构建时打包的自带 CPython 3.14 + 全部依赖。
-#      MoviePilot V3 要求 requires-python >=3.14，而 fnOS 只有 python312，
-#      所以正常安装都走这个。它是可重定位的普通解释器目录（不是 venv，没有
-#      pyvenv.cfg），bin/python、bin/python3、lib/python3.14/site-packages
-#      一应俱全（bin/python 与 bin/python3 都是指向 bin/python3.14 的符号链接），
-#      所以"解释器根目录"和原来的"venv 目录"用法完全一致。
-#   2. ${TRIM_APPDEST}/venv —— 历史版本打包的 venv（升级场景兼容）。
-#   3. ${TRIM_PKGVAR}/venv —— 安装时用 fnOS python312 在线创建的 venv（兜底）。
-# 注意：pip 一律用 "${python}" -m pip 调用，不要直接执行 ${VENV_DIR}/bin/pip。
-#       python-build-standalone 的 bin/pip 用的是 `exec "$(dirname -- "$(realpath
-#       -- "$0")")/python3.14"` 这种相对路径 trampoline（并非构建机绝对路径
-#       shebang，是可重定位的），但它依赖系统存在 realpath；用 -m pip 可以少
-#       依赖一个外部命令，且对 venv 与自带运行时两种布局都成立。
-# manifest 已不再声明 python312（本应用自带 CPython 3.14），这里只为"未打包运行时
-# 的降级包"留一条在线兜底路径。正常安装用不到。
-MP_FNOS_PYTHON="/var/apps/python312/target/bin/python3"
+# 新版本使用 fnOS 提供的 CPython 3.14 + 持久化独立 venv。
+# 保留 app/python 与 app/venv 检测仅用于旧包/异常升级兼容。
+MP_FNOS_PYTHON_CANDIDATES=(
+    "/var/apps/python314/target/bin/python3"
+    "/var/apps/python314/target/bin/python3.14"
+    "/usr/bin/python3.14"
+    "/usr/local/bin/python3.14"
+)
+
+mp_fnos_python() {
+    local py
+    for py in "${MP_FNOS_PYTHON_CANDIDATES[@]}"; do
+        if [ -x "${py}" ] && "${py}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,14) else 1)' >/dev/null 2>&1; then
+            echo "${py}"
+            return 0
+        fi
+    done
+    return 1
+}
 
 mp_runtime_dir() {
     if [ -x "${TRIM_APPDEST:-}/python/bin/python3" ]; then
@@ -364,39 +366,37 @@ mp_runtime_dir() {
         echo "${TRIM_APPDEST}/venv"
         return 0
     fi
-    if [ -x "${TRIM_PKGVAR:-}/venv/bin/python" ]; then
+    if [ -x "${TRIM_PKGVAR:-}/venv/bin/python3" ] || [ -x "${TRIM_PKGVAR:-}/venv/bin/python" ]; then
         echo "${TRIM_PKGVAR}/venv"
         return 0
     fi
     return 1
 }
 
-# 应用主解释器（跑 supervisor 与后端）。找不到返回 1。
-# 优先 bin/python3、退回 bin/python：自带运行时两者都有，venv 里通常只有 python3，
-# 历史打包的 venv 则可能只有 python。两种布局都覆盖。
 mp_app_python() {
     local rt
     if rt="$(mp_runtime_dir)"; then
         if [ -x "${rt}/bin/python3" ]; then
             echo "${rt}/bin/python3"
-        else
+        elif [ -x "${rt}/bin/python" ]; then
             echo "${rt}/bin/python"
+        else
+            return 1
         fi
         return 0
     fi
     return 1
 }
 
-# 通用解释器：优先应用运行时，其次 fnOS python312，最后 PATH 里的 python3。
-# 用于跑只依赖标准库的脚本（如 gateway-proxy.py），保证运行时缺失时仍能起代理。
+# 代理只使用标准库，可直接由系统 Python 3.14 运行；应用后端始终使用 venv。
 mp_any_python() {
-    local rt
-    if rt="$(mp_runtime_dir)"; then
+    local rt py
+    if rt="$(mp_runtime_dir)" && [ -x "${rt}/bin/python3" ]; then
         echo "${rt}/bin/python3"
         return 0
     fi
-    if [ -x "${MP_FNOS_PYTHON}" ]; then
-        echo "${MP_FNOS_PYTHON}"
+    if py="$(mp_fnos_python)"; then
+        echo "${py}"
         return 0
     fi
     command -v python3 2>/dev/null
