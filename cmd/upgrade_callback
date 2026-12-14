@@ -90,8 +90,10 @@ mp_env_ensure_secret "${CONFIG_DIR}/app.env" "SECRET_KEY"
 mp_env_ensure_secret "${CONFIG_DIR}/app.env" "RESOURCE_SECRET_KEY"
 
 # 旧版持久化 venv 可能由 Python 3.12 创建；ABI 不兼容时必须重建。
-if [ "${RUNTIME_BUNDLED}" != "1" ] && [ -x "${VENV_DIR}/bin/python" ] \
-        && ! "${VENV_DIR}/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,14) else 1)' >/dev/null 2>&1; then
+VENV_PYTHON="${VENV_DIR}/bin/python3"
+[ -x "${VENV_PYTHON}" ] || VENV_PYTHON="${VENV_DIR}/bin/python"
+if [ "${RUNTIME_BUNDLED}" != "1" ] && [ -x "${VENV_PYTHON}" ] \
+        && ! "${VENV_PYTHON}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,14) else 1)' >/dev/null 2>&1; then
     log "检测到旧 venv 不是 Python 3.14，重建环境"
     rm -rf "${VENV_DIR}"
 fi
