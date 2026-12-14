@@ -5,7 +5,7 @@ MoviePilot fnOS 应用 跨平台构建脚本（推荐，Windows / Linux / macOS 
 ==========================================================================
 功能：
   1. 下载 MoviePilot V3 后端源码与前端 dist，统一收敛到 .local-build/
-  2. （可选 --with-runtime）准备自带 Python 运行时与全部依赖到 .local-build/python
+  2. 从上游 uv.lock 导出锁定依赖清单，供 NAS 首次安装到独立 venv
   3. 在 .local-build/pkg/ 组装干净的应用目录树（只含进包内容），并按目标架构
      改写包内 manifest 的 platform 声明（amd64 -> x86、arm64 -> arm）
   4. 按开发机平台自动下载 fnpack 并打包
@@ -36,25 +36,10 @@ MoviePilot fnOS 应用 跨平台构建脚本（推荐，Windows / Linux / macOS 
                                    # FNPACK_CRT 传路径（CI 即如此），或先
                                    # `fnpack cert import` 导入一次后直接 --sign
 
-自带 Python 运行时（--with-runtime）：
-  MoviePilot V3 的 pyproject.toml 声明 requires-python >=3.14，而 fnOS 应用中心
-  只提供 python312，所以应用必须自带解释器（官方 docker/Dockerfile 同样自带
-  /opt/python）。做法是下载 python-build-standalone 的 CPython 3.14，用 uv 按
-  uv.lock 把依赖直接装进它的 site-packages —— 不用 venv，因为 venv 的 bin/python
-  是指向构建机绝对路径的符号链接，打进包搬到 NAS 必然失效。整套 app/python/
-  是可重定位的，安装时无需在 NAS 上做任何二次安装。
-
-  构建期有四道自检，任何一道不过就终止（宁可构建失败，也不打出能装不能跑的包）：
-    1. 依赖自检   —— 用自带解释器实际 import fastapi/uvicorn/sqlalchemy/pydantic/orjson
-    2. glibc 审计 —— wheel 标签的 manylinux 基线不得高于 fnOS(Debian 12, glibc 2.36)；
-                     PBS 不自带 _manylinux 策略，pip/uv 会按 runner 的 glibc 2.39 选包，
-                     所以解析阶段就用 --python-platform 把选择限制在 manylinux_2_36 内
-    3. 源码审计   —— 允许源码构建（anitopy / pinyin2hanzi 等纯 Python 包没有 wheel），
-                     但凡是本地编译出 .so 的，一律终止：它链接的是 runner 的 glibc
-    4. 路径断言   —— python/bin/python3、bin/python、lib/python3.14/site-packages 必须存在
-
-  仅 Linux/macOS 可用（无法交叉准备 Linux 运行时）。缺省不打包运行时，安装时
-  退回 fnOS python312 在线安装依赖。
+系统 Python 运行时：
+  fnOS 提供 CPython 3.14，应用包不再携带解释器或第三方依赖。
+  构建期只从上游 uv.lock 导出 requirements.lock.txt，安装时由 cmd/install_callback
+  安装到 TRIM_PKGVAR/venv。venv 由 NAS 本机 Python 创建，避免构建机绝对路径与 ABI 问题。
 
 目标架构（--arch）：
   MoviePilot-Resources 内置 python311-314 × linux-amd64/aarch64/darwin/win 的
@@ -94,7 +79,7 @@ PKG_DIR = BUILD_DIR / "pkg"                   # 组装后的打包目录（临�
 # 下载/构建产物统一放 .local-build 下，不污染项目根
 MP_DIR = BUILD_DIR / "mp"                     # 后端源码
 FE_DIR = BUILD_DIR / "frontend"               # 前端 dist
-PYTHON_DIR = BUILD_DIR / "python"             # 自带 Python 运行时 + 依赖（--with-runtime 时）
+PYTHON_DIR = BUILD_DIR / "python"             # 旧版兼容缓存，不再进入新包
 VERSION_FILE = BUILD_DIR / "versions.json"
 
 # fnpack 版本（官方下载站）。1.3.3 起打包默认要用开发者证书签名（没证书直接失败），
@@ -1757,39 +1742,13 @@ def main():
     else:
         log("==> 目标架构: 未显式指定（Windows 本地构建），sites 原生变体将全部保留")
 
-    # 自带运行时的原生扩展（.so）是按构建机架构装出来的，跨架构捆绑会得到
-    # 一个能装但起不来的包，必须提前拦住。
-    if args.with_runtime and target_arch and target_arch != get_platform_arch():
-        log(f"错误: --with-runtime 要求目标架构与构建机架构一致，"
-            f"当前目标 {target_arch} / 构建机 {get_platform_arch()}。")
-        log("      请在与目标架构一致的机器（或 CI runner）上构建，"
-            "或去掉 --with-runtime（安装时在线安装依赖）。")
-        sys.exit(1)
-
-    if args.clean and BUILD_DIR.exists():
-        shutil.rmtree(BUILD_DIR)
-    BUILD_DIR.mkdir(parents=True, exist_ok=True)
-
-    if not args.skip_mp:
-        fetch_moviepilot(args.force)
-    if not args.skip_fe:
-        fetch_frontend(args.force)
-    fetch_resources(args.force)   # 资源包为 MoviePilot V3 必需，默认始终同步
-
-    # 运行时是否真的打进包，必须显式确认：历史上 build_venv() 静默 return False，
-    # main() 又不看返回值，结果 CI 全绿却打出零依赖的包。这里把返回值当硬条件，
-    # 并且把结论打印在最后一行，便于在 CI 日志里一眼确认。
-    runtime_bundled = False
     if args.with_runtime:
-        runtime_bundled = build_runtime(target_arch, args.force, args.no_build)
-        if not runtime_bundled:
-            log("")
-            log("!!! 警告: 本次产物**不含** Python 运行时与依赖 !!!")
-            log("!!! 真机安装时将退回 fnOS python312 在线安装依赖（需联网且要求 NAS 可访问 PyPI）")
-            log("")
+        log("提示: --with-runtime 已弃用；新包统一使用 fnOS 系统 Python 3.14 + 独立 venv。")
+
+    runtime_bundled = False
 
     fnpack_bin = ensure_fnpack(args.force)
-    built = build_fpk(fnpack_bin, args.with_runtime, target_arch,
+    built = build_fpk(fnpack_bin, False, target_arch,
                       args.signing, args.key, args.cert)
 
     log("")
@@ -1799,7 +1758,7 @@ def main():
         log(f"    包内 platform: {PLATFORM_BY_ARCH[target_arch]}（按目标架构 {target_arch} 填写）")
     else:
         log("    包内 platform: 保持 manifest 原值（未判定目标架构，仅本地试装）")
-    log(f"    自带运行时   : {'是（CPython ' + PYTHON_FULL_VERSION + ' + 全部依赖）' if runtime_bundled else '否（安装时需联网装依赖）'}")
+    log("    Python 运行时 : fnOS 系统 Python 3.14（独立 venv，安装时下载依赖）")
     log(f"    依赖清单     : {'app/mp/requirements.lock.txt' if (BUILD_DIR / 'requirements.lock.txt').exists() else '未生成'}")
     log(f"    签名         : {'是（开发者证书签名，可提交应用中心）' if built['signed'] else '否（未签名包，不能提交上架）'}")
     if built["signed"] and built["cert"].get("not_after"):
