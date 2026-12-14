@@ -120,49 +120,47 @@ if [ "${RUNTIME_BUNDLED}" != "1" ] \
     [ -x "${PYTHON}" ] || PYTHON="${VENV_DIR}/bin/python"
 fi
 
-# 确保 Python 依赖完整（非打包 venv 时在线补齐）
-# 优化：大多数升级只是改代码、依赖不变。若 venv 依赖已安装且校验通过（秒级 pip check），
-#       直接跳过耗时的 pip install，只做数据库迁移，把升级从"重装全部依赖"缩短到几秒。
-#       仅当依赖确实缺失（pip check 失败）或从未装过时才走完整 pip install。
+# 确保 Python 依赖完整：用锁文件摘要识别依赖变更，不能只依赖 pip check。
+# pip check 只检查已安装包之间的约束；上游新增依赖时即使它通过，也必须同步新锁文件。
 NEED_INSTALL=0
 if [ "${RUNTIME_BUNDLED}" = "1" ]; then
-    NEED_INSTALL=0
-    # 升级会整包替换应用目录，自带运行时也随之被换成新包里的那份。这里同样做一次
-    # 自检：新包若因缺 wheel / glibc 过新而不可用，必须让升级明确失败，否则会
-    # 留下一个"升级成功但起不来"的应用，且旧版本已被覆盖、无法回退。
     if ! "${PYTHON}" -c "import fastapi, uvicorn, sqlalchemy, pydantic" \
             >> "${TRIM_PKGVAR}/upgrade.log" 2>&1; then
         {
-            echo "升级失败：新版本自带的 Python 运行时缺少核心依赖，已终止升级"
+            echo "升级失败：历史自带 Python 运行时缺少核心依赖，已终止升级"
             echo "--------------------------------------------------"
             tail -n 40 "${TRIM_PKGVAR}/upgrade.log" 2>/dev/null
         } > "$TRIM_TEMP_LOGFILE"
         exit 1
     fi
-    log "自带运行时自检通过：$("${PYTHON}" -V 2>&1)"
-elif [ ! -f "${VENV_DIR}/.deps_done" ]; then
-    NEED_INSTALL=1
+    log "历史自带运行时自检通过：$("${PYTHON}" -V 2>&1)"
 else
-    if "${PYTHON}" -m pip check >> "${TRIM_PKGVAR}/upgrade.log" 2>&1; then
-        NEED_INSTALL=0
-    else
+    REQ_FILE="${MP_SRC}/requirements.lock.txt"
+    [ -f "${REQ_FILE}" ] || REQ_FILE="${MP_SRC}/requirements.txt"
+    if [ ! -s "${REQ_FILE}" ]; then
+        {
+            echo "升级失败：未找到有效依赖清单（requirements.lock.txt / requirements.txt）"
+            tail -n 40 "${TRIM_PKGVAR}/upgrade.log" 2>/dev/null
+        } > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    fi
+    CURRENT_DEPS_HASH="$(sha256sum "${REQ_FILE}" | awk '{print $1}')"
+    if [ -z "${CURRENT_DEPS_HASH}" ]; then
+        echo "升级失败：无法计算 Python 依赖清单摘要" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    fi
+    if [ ! -f "${VENV_DIR}/.deps_done" ] \
+            || [ "$(cat "${VENV_DIR}/.deps_done" 2>/dev/null)" != "${CURRENT_DEPS_HASH}" ]; then
+        NEED_INSTALL=1
+    elif ! "${PYTHON}" -m pip check >> "${TRIM_PKGVAR}/upgrade.log" 2>&1 \
+            || ! "${PYTHON}" -c "import fastapi, uvicorn, sqlalchemy, pydantic" \
+                >> "${TRIM_PKGVAR}/upgrade.log" 2>&1; then
         NEED_INSTALL=1
     fi
 fi
 
 if [ "${NEED_INSTALL}" = "1" ]; then
-    # 依赖清单用构建时从 uv.lock 导出的 requirements.lock.txt：
-    # 上游 V3 起已不再提供 requirements.txt，沿用旧路径必然失败。
-    REQ_FILE="${MP_SRC}/requirements.lock.txt"
-    [ -f "${REQ_FILE}" ] || REQ_FILE="${MP_SRC}/requirements.txt"
-    if [ ! -f "${REQ_FILE}" ]; then
-        {
-            echo "升级失败：未找到依赖清单（requirements.lock.txt / requirements.txt）"
-            echo "--------------------------------------------------"
-            tail -n 40 "${TRIM_PKGVAR}/upgrade.log" 2>/dev/null
-        } > "$TRIM_TEMP_LOGFILE"
-        exit 1
-    fi
+    log "同步 Python 依赖（锁文件摘要：${CURRENT_DEPS_HASH}）..."
     PIP_MIRRORS=(
         "https://mirrors.aliyun.com/pypi/simple/"
         "https://mirrors.cloud.tencent.com/pypi/simple/"
@@ -174,22 +172,37 @@ if [ "${NEED_INSTALL}" = "1" ]; then
         if "${PYTHON}" -m pip install -r "${REQ_FILE}" \
                 -i "${mirror}" \
                 --trusted-host "$(echo "${mirror}" | sed -E 's#https?://([^/]+)/.*#\1#')" \
+                --timeout 30 --retries 3 --disable-pip-version-check --no-input \
                 >> "${TRIM_PKGVAR}/upgrade.log" 2>&1; then
             PIP_OK=1
             break
         fi
+        log "pip 镜像源失败：${mirror}"
     done
-    # 全部镜像失败必须终止升级：不能标记 .deps_done，否则带着缺依赖的
-    # venv 启动后端只会崩溃循环
     if [ "${PIP_OK}" != "1" ]; then
         {
-            echo "升级失败：Python 依赖安装失败（所有镜像源均不可用），最近日志："
+            echo "升级失败：Python 依赖安装失败（所有镜像源均不可用），旧依赖标记保持不变"
             echo "--------------------------------------------------"
             tail -n 40 "${TRIM_PKGVAR}/upgrade.log" 2>/dev/null
         } > "$TRIM_TEMP_LOGFILE"
         exit 1
     fi
-    touch "${VENV_DIR}/.deps_done"
+    if ! "${PYTHON}" -m pip check >> "${TRIM_PKGVAR}/upgrade.log" 2>&1 \
+            || ! "${PYTHON}" -c "import fastapi, uvicorn, sqlalchemy, pydantic" \
+                >> "${TRIM_PKGVAR}/upgrade.log" 2>&1; then
+        {
+            echo "升级失败：依赖同步后的完整性/核心导入检查未通过，未更新完成标记"
+            echo "--------------------------------------------------"
+            tail -n 40 "${TRIM_PKGVAR}/upgrade.log" 2>/dev/null
+        } > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    fi
+    printf '%s\n' "${CURRENT_DEPS_HASH}" > "${VENV_DIR}/.deps_done.tmp" \
+        && mv "${VENV_DIR}/.deps_done.tmp" "${VENV_DIR}/.deps_done" || {
+        echo "升级失败：无法写入依赖完成标记" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    }
+    log "Python 依赖同步与校验完成"
 fi
 
 # 数据库结构迁移（用子 shell 切换 cwd，避免影响后续步骤的工作目录）
