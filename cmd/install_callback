@@ -180,13 +180,11 @@ trim_venv_cache() {
     local venv_dir="$1"
     [ -n "${venv_dir}" ] || return 0
     [ -d "${venv_dir}" ] || return 0
-    log "清理在线 venv 缓存/元数据（__pycache__/*.pyc/*.dist-info）..."
+    log "清理在线 venv 字节码缓存（保留 .dist-info 元数据）..."
     # 删除所有 __pycache__ 目录（rm -rf 递归删除，无需 -prune）
     find "${venv_dir}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null
     # 删除所有 .pyc / .pyo 字节码
     find "${venv_dir}" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev/null
-    # 删除 .dist-info / .egg-info 元数据目录
-    find "${venv_dir}" -type d \( -name "*.dist-info" -o -name "*.egg-info" \) -exec rm -rf {} + 2>/dev/null
     log "venv 缓存清理完成"
 }
 
