@@ -1,9 +1,7 @@
 #!/bin/bash
 ### MoviePilot 安装后初始化
-### 运行时：优先用构建时打包的自带 Python 3.14（app/python，含全部依赖，安装时无需联网）；
-###         缺失时（仅可能出现在本地未加 --with-runtime 构建的降级包）退回 fnOS
-###         python312 在线建 venv。注意 manifest 已不再声明 python312，正常安装
-###         路径用不到它。
+### 运行时：使用 fnOS Python 3.14，在持久化目录 TRIM_PKGVAR/venv 创建独立环境。
+###         旧版 app/python 运行时仍兼容，供旧包回滚/升级场景使用。
 set -u
 
 NODE_BIN="/var/apps/nodejs_v24/target/bin"
@@ -19,12 +17,13 @@ CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 # shellcheck source=lib.sh
 . "${CMD_DIR}/lib.sh" 2>/dev/null || true
 
-PYTHON_BIN="/var/apps/python312/target/bin/python3"   # fnOS 运行时，仅用于兜底建 venv
+PYTHON_BIN="$(mp_fnos_python 2>/dev/null || true)"
+[ -n "${PYTHON_BIN}" ] || PYTHON_BIN="/var/apps/python314/target/bin/python3"
 
 # 运行时解析（顺序即优先级）：
 #   1. app/python          —— 构建时打包的自带 CPython 3.14 + 全部依赖，安装时完全不联网
 #   2. app/venv            —— 历史版本打包的 venv（升级兼容）
-#   3. ${TRIM_PKGVAR}/venv —— 用 fnOS python312 在线创建（兜底，需 NAS 可访问外网）
+#   3. ${TRIM_PKGVAR}/venv —— 用 fnOS Python 3.14 创建（需 NAS 可访问 PyPI）
 BUNDLED_RUNTIME="${TRIM_APPDEST}/python"
 LEGACY_BUNDLED_VENV="${TRIM_APPDEST}/venv"
 ONLINE_VENV="${TRIM_PKGVAR}/venv"
@@ -102,9 +101,19 @@ if [ "${RUNTIME_BUNDLED}" = "1" ]; then
     fi
     log "自带运行时自检通过：$("${PYTHON}" -V 2>&1)"
 else
-    log "创建 Python 虚拟环境（fnOS python312）..."
-    "${PYTHON_BIN}" -m venv "${VENV_DIR}" >> "${TRIM_PKGVAR}/install.log" 2>&1 \
-        || fail "Python 虚拟环境创建失败"
+    if ! "${PYTHON_BIN}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,14) else 1)' >/dev/null 2>&1; then
+        fail "需要 fnOS Python 3.14，当前解释器不兼容：${PYTHON_BIN}"
+    fi
+    if [ -x "${PYTHON}" ] && ! "${PYTHON}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,14) else 1)' >/dev/null 2>&1; then
+        log "检测到旧 venv 不是 Python 3.14，重建环境"
+        rm -rf "${VENV_DIR}"
+        rm -f "${VENV_DIR}/.deps_done"
+    fi
+    log "创建/复用 Python 3.14 虚拟环境（fnOS 系统解释器）..."
+    if [ ! -x "${VENV_DIR}/bin/python3" ] && [ ! -x "${VENV_DIR}/bin/python" ]; then
+        "${PYTHON_BIN}" -m venv "${VENV_DIR}" >> "${TRIM_PKGVAR}/install.log" 2>&1 \
+            || fail "Python 3.14 虚拟环境创建失败"
+    fi
     PYTHON="${VENV_DIR}/bin/python3"
     [ -x "${PYTHON}" ] || PYTHON="${VENV_DIR}/bin/python"
 fi
