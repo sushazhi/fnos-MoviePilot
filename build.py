@@ -1716,10 +1716,7 @@ def main():
                              "（安装时完全不联网；仅 Linux/macOS 可用）。"
                              "--with-venv 为兼容旧命令保留的别名")
     parser.add_argument("--no-build", dest="no_build", action="store_true",
-                        help="严格模式：禁止从源码构建，只用预编译 wheel。"
-                             "默认关闭 —— MoviePilot 有 anitopy、pinyin2hanzi 等"
-                             "纯 Python 的 sdist-only 依赖，禁止构建会直接解析失败。"
-                             "原生扩展的 glibc 风险由 _audit_source_builds 审计兜底")
+                        help="兼容旧命令；新构建仅导出依赖锁文件，不在构建机安装依赖")
     sign_group = parser.add_mutually_exclusive_group()
     sign_group.add_argument("--sign", dest="signing", action="store_const", const="sign",
                             help="必须用开发者证书签名（没有可用证书就报错退出）。"
