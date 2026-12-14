@@ -166,7 +166,7 @@ ${TRIM_PKGVAR}/plugins_src/          # 真实插件源码（不随应用包替�
 ## 从源码构建
 
 ```bash
-python build.py                       # 系统 Python 3.14 + 独立 venv（推荐）
+python build.py                       # 下载源码 + 前端并打包（系统 Python 3.14 + 独立 venv）
 python build.py --sign                 # 必须用开发者证书签名（上架应用中心用这个）
 python build.py --nosign              # 明确不签名（仅本地调试）
 python build.py --force               # 强制重新下载外部资源
@@ -175,7 +175,7 @@ python build.py --arch arm64          # 显式声明目标架构
 python build.py --skip-mp / --skip-fe # 跳过下载后端 / 前端
 ```
 
-构建脚本会：下载 `UPSTREAM_TAG` 钉住的上游源码 → 下载前端 `dist.zip` → 同步站点资源包 →从上游 uv.lock 导出 requirements.lock.txt（安装时由 NAS 安装依赖） → 组装目录树并用 fnpack 打 `.fpk`。
+构建脚本会：下载 `UPSTREAM_TAG` 钉住的上游源码 → 下载前端 `dist.zip` → 同步站点资源包 → 从上游 uv.lock 导出 requirements.lock.txt（安装时由 NAS 安装依赖） → 组装目录树并用 fnpack 打 `.fpk`。
 
 所有构建产物收敛在 `.local-build/`（已 gitignore），项目根不残留。
 
@@ -211,9 +211,7 @@ FNPACK_KEY=$PWD/developer.key FNPACK_CRT=$PWD/developer.crt \
   python build.py --arch amd64 --sign
 ```
 
-> **签名包只能在 Linux/macOS 上构建。** 签名覆盖包内每个文件的 sha256，签完再改归档就
-> 作废；而 fnpack 在 Windows 上把文件写成 `0666`，Windows 上 fnpack 对文件权限的处理与 Linux 不同，因此 Windows 本地构建固定出未签名包；要签名包
-> 请走 CI 或 WSL（命令完全一致）。`FNPACK_ALLOW_WINDOWS_SIGN=1` 只是验证签名链路的逃生舱，
+> **签名包建议通过 Linux CI 构建。** 签名覆盖包内每个文件的 sha256；Windows 上 fnpack 对文件权限的处理与 Linux 不同，因此 Windows 本地构建固定出未签名包。要签名包请走 CI 或 WSL（命令完全一致）。`FNPACK_ALLOW_WINDOWS_SIGN=1` 只是验证签名链路的逃生舱，
 > 产物别安装、别提交。
 
 ### 在 GitHub 上启用签名（一次配置）
