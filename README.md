@@ -167,9 +167,8 @@ ${TRIM_PKGVAR}/plugins_src/          # 真实插件源码（不随应用包替�
 
 ```bash
 python build.py                       # 下载源码 + 前端并打包
-python build.py --with-runtime        # 自带 CPython 3.14 + 全部依赖（仅 Linux/macOS，推荐）
-python build.py --with-runtime --no-build   # 严格模式：禁止源码构建，只用预编译 wheel
-python build.py --with-runtime --sign # 必须用开发者证书签名（上架应用中心用这个）
+python build.py                       # 系统 Python 3.14 + 独立 venv（推荐）
+python build.py --sign                 # 必须用开发者证书签名（上架应用中心用这个）
 python build.py --nosign              # 明确不签名（仅本地调试）
 python build.py --force               # 强制重新下载外部资源
 python build.py --clean               # 构建前清理 .local-build
@@ -177,7 +176,7 @@ python build.py --arch arm64          # 显式声明目标架构
 python build.py --skip-mp / --skip-fe # 跳过下载后端 / 前端
 ```
 
-构建脚本会：下载 `UPSTREAM_TAG` 钉住的上游源码 → 下载前端 `dist.zip` → 同步站点资源包 →（可选）装配 CPython 运行时与依赖 → 组装目录树并用 fnpack 打 `.fpk`。
+构建脚本会：下载 `UPSTREAM_TAG` 钉住的上游源码 → 下载前端 `dist.zip` → 同步站点资源包 →从上游 uv.lock 导出 requirements.lock.txt（安装时由 NAS 安装依赖） → 组装目录树并用 fnpack 打 `.fpk`。
 
 所有构建产物收敛在 `.local-build/`（已 gitignore），项目根不残留。
 
@@ -185,7 +184,7 @@ python build.py --skip-mp / --skip-fe # 跳过下载后端 / 前端
 
 - **只构建当前上游版本**：`build.py` 的 `UPSTREAM_TAG` 钉死上游 tag，同一次构建结果可复现；升级上游就是改这一个常量（`tools/bump_upstream.py` 自动改并同步 `manifest`）
 - **版本号 = 上游 tag**（去前导 `v`）：上游 `v3.0.10-1` → 应用版本 `3.0.10-1`，git tag 同名
-- **包内 `platform` 随架构填写**：`--arch amd64` 的包写 `platform = x86`、`--arch arm64` 写 `platform = arm`（只改 `.local-build/pkg` 里的副本，仓库 `manifest` 保持 `all` 不变）。应用自带按架构编译的运行时与原生依赖，一份包实际只支持一种架构；声明 `all` 会让审核侧误以为一份包同时兼容 x86/arm（官方 FAQ 明确：填 `all` 不会让应用自动兼容两种架构），所以 CI 还会解包核对这一行与 matrix 架构一致
+- **包内 `platform` 随架构填写**：`--arch amd64` 的包写 `platform = x86`、`--arch arm64` 写 `platform = arm`（只改 `.local-build/pkg` 里的副本，仓库 `manifest` 保持 `all` 不变）。资源包内含按架构区分的原生扩展，一份包实际只支持一种架构；声明 `all` 会让审核侧误以为一份包同时兼容 x86/arm，所以 CI 还会解包核对这一行与 matrix 架构一致
 - **fnpack 钉在 1.3.4**（`build.py` 的 `FNPACK_VERSION`，缓存二进制会自动校验版本并重下）。1.3.3 起上架必须用开发者证书签名，`build.py` 按「有没有可用证书」自动决定签名还是 `--nosign`（详见下面的「签名打包」）
 - **manifest 的 `changelog` 只保留当前版本一条**，每次跟进整条替换；Release 正文只取「版本号 + 第 1 条」
 - 打 tag 前须先同步 `manifest` 的 `version`，CI 会校验二者一致，不一致直接失败
@@ -206,11 +205,11 @@ fnOS 应用中心只收**用当前开发者证书签名**的 `.fpk`：官方明�
 ```bash
 # 本机（Linux/macOS）：导入一次，之后 build 自动签名
 fnpack cert import -key developer.key -crt developer.crt
-python build.py --with-runtime --arch amd64 --sign
+python build.py --arch amd64 --sign
 
 # 不导入证书，直接指定材料（CI 的写法；也接受 --key / --cert 参数）
 FNPACK_KEY=$PWD/developer.key FNPACK_CRT=$PWD/developer.crt \
-  python build.py --with-runtime --arch amd64 --sign
+  python build.py --arch amd64 --sign
 ```
 
 > **签名包只能在 Linux/macOS 上构建。** 签名覆盖包内每个文件的 sha256，签完再改归档就
@@ -256,7 +255,7 @@ FNPACK_KEY=$PWD/developer.key FNPACK_CRT=$PWD/developer.crt \
 | `.github/workflows/check-upstream.yml` | 检查上游新版本 → 改 pin/manifest → 提交 → 打 tag → 派发构建 | 每周二 11:23（北京时间）或手动 |
 | `.github/workflows/build-and-release.yml` | 分架构（`amd64` / `arm64`）打包并创建 Release | 上面派发、push `v*` tag、手动 |
 
-产物命名 `moviepilot-<version>-<arch>.fpk`。构建后校验包内 `app/python/bin/python3` 存在，抽查 `fastapi/uvicorn/sqlalchemy/pydantic_core/orjson`，核对包内 `manifest` 的 `platform` 与架构一致（`amd64` → `x86`、`arm64` → `arm`），并在配了 `FNPACK_KEY` / `FNPACK_CRT` 时确认产物带 `META-INF/` 签名（`build.py` 与 workflow 各验一次）。没有这两个 secret 时产物是未签名包，workflow 会打 `::warning::` 提示不能提交上架。
+产物命名 `moviepilot-<version>-<arch>.fpk`。构建后校验包内不含 `app/python`、包含 `requirements.lock.txt`，并核对包内 `manifest` 的 `platform` 与架构一致（`amd64` → `x86`、`arm64` → `arm`），并在配了 `FNPACK_KEY` / `FNPACK_CRT` 时确认产物带 `META-INF/` 签名（`build.py` 与 workflow 各验一次）。没有这两个 secret 时产物是未签名包，workflow 会打 `::warning::` 提示不能提交上架。
 
 > 本仓库约定：用内置 `GITHUB_TOKEN` 推的 tag **不会触发其它 workflow**，所以「改完 pin 打 tag」后由 `check-upstream.yml` 显式 `workflow_dispatch` 派发构建，而不是等 tag 触发。
 
@@ -278,11 +277,11 @@ python tools/autologin_smoke.py   # 网关免登录：起真实 node 前端服�
 
 ## 已知限制
 
-- 产物体积数百 MB（自带解释器 + 全部依赖），这是「安装时零联网」的代价
+- 首次安装需要联网下载 Python 依赖；Python 解释器由 fnOS 的 `python314` 提供，不进入 FPK
 - 依赖优先用预编译 wheel（`anitopy`、`pinyin2hanzi` 只有 sdist，不能一刀切 `--no-build`）；wheel 的 manylinux 基线不得高于 glibc 2.36（fnOS / Debian 12）
-- MoviePilot 插件依赖由后端运行时 pip 装进 `app/python/site-packages`，**整包升级后需重新安装插件依赖**（插件源码本身已由 `plugins_src` 持久化，不再随升级丢失）
+- MoviePilot 插件依赖由后端运行时 pip 装进 `TRIM_PKGVAR/venv`；插件源码由 `plugins_src` 持久化
 - 自更新要求应用目录（`TRIM_APPDEST`）可写；只读时跳过更新并记日志，只能靠重新装包升级
-- 自更新不替换 `app/python/` 运行时；新版引入新依赖时由更新器 pip 增量补装（需联网，走国内镜像）
+- 新版引入新依赖时由更新器向独立 venv 增量补装（需联网，走国内镜像）
 - 站点资源同步只替换认证扩展与站点索引两个文件，不动 `site-packages`
 - 默认 SQLite；需 PostgreSQL 时在 `app.env` 设 `DB_TYPE=postgresql` 并自行安装 PostgreSQL
 - 应用中心装包升级的耗时主要来自 fnOS 解压 fpk 本身，瓶颈是**文件数**而非体积，只能在构建期优化
