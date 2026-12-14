@@ -19,7 +19,7 @@ lib = read("cmd/lib.sh")
 workflow = read(".github/workflows/build-and-release.yml")
 readme = read("README.md")
 
-assert re.search(r"^install_dep_apps\s*=\s*python314;nodejs_v24\s*$", manifest, re.M)
+assert re.search(r"^install_dep_apps\s*=\s*python314:nodejs_v24\s*$", manifest, re.M)
 assert "sys.version_info >= (3,14)" in install_init
 assert "mp_fnos_python" in lib and "/var/apps/python314/target/bin/python3" in lib
 assert "python -m venv" not in install  # always invoke the resolved interpreter
