@@ -31,8 +31,7 @@ else
         VENV_DIR="${TRIM_PKGVAR}/venv"
     fi
     PYTHON_BIN="/var/apps/python314/target/bin/python3"
-    # 自带运行时与 venv 的差异：前者同时有 bin/python3 与 bin/python，后者通常
-    # 只有 bin/python3（python3 -m venv 在部分版本不建 bin/python）。
+    # venv 在不同 Python 构建中可能只有 python3，也可能同时提供 python。
     if [ -x "${VENV_DIR}/bin/python3" ]; then
         APP_PYTHON="${VENV_DIR}/bin/python3"
     else
