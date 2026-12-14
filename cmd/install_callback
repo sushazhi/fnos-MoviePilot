@@ -153,17 +153,17 @@ pip_mirror_host() {
 }
 
 pip_install() {
-    # $1 = pip 子命令参数，逐个镜像尝试，成功即返回
-    # 必须用 "${PYTHON}" -m pip：自带运行时的 bin/pip 是相对路径 trampoline，
-    # 直接执行会额外依赖系统 realpath；-m pip 对两种布局都成立。
-    local args="$1"
+    # 参数按数组边界传递，依赖清单路径含空格时也不会被拆开。
+    # 必须用 "${PYTHON}" -m pip，兼容系统 venv 与历史自带运行时。
+    local mirror
     for mirror in "${PIP_MIRRORS[@]}"; do
         log "尝试 pip 镜像源：${mirror}"
-        if "${PYTHON}" -m pip install ${args} \
+        if "${PYTHON}" -m pip install "$@" \
                 -i "${mirror}" \
                 --trusted-host "$(pip_mirror_host "${mirror}")" \
                 --timeout "${PIP_TIMEOUT}" \
                 --retries "${PIP_RETRIES}" \
+                --disable-pip-version-check --no-input \
                 >> "${TRIM_PKGVAR}/install.log" 2>&1; then
             return 0
         fi
@@ -189,30 +189,52 @@ trim_venv_cache() {
 }
 
 if [ "${RUNTIME_BUNDLED}" = "1" ]; then
-    : # 构建时已打包自带解释器与全部依赖，跳过在线安装
-elif [ ! -f "${VENV_DIR}/.deps_done" ]; then
-    log "安装 Python 依赖（可能需要数分钟，使用加速源）..."
-    # 依赖清单用构建时从 uv.lock 导出的 requirements.lock.txt：上游 V3 起已不再
-    # 提供 requirements.txt，沿用旧路径必然失败。仅在锁文件缺失时才退回旧路径。
+    : # 历史自带运行时已包含依赖
+else
+    # 锁文件摘要作为依赖环境版本：仅检查 pip check 不够，因为新增依赖不会被自动安装。
     REQ_FILE="${MP_SRC}/requirements.lock.txt"
     if [ ! -f "${REQ_FILE}" ]; then
         REQ_FILE="${MP_SRC}/requirements.txt"
-        log "警告: 未找到 requirements.lock.txt，退回 requirements.txt（V3 下通常不存在）"
+        log "警告: 未找到 requirements.lock.txt，退回 requirements.txt"
     fi
-    if [ ! -f "${REQ_FILE}" ]; then
-        fail "未找到依赖清单（requirements.lock.txt / requirements.txt），无法安装依赖"
+    [ -s "${REQ_FILE}" ] || fail "未找到有效依赖清单（requirements.lock.txt / requirements.txt）"
+    CURRENT_DEPS_HASH="$(sha256sum "${REQ_FILE}" | awk '{print $1}')"
+    [ -n "${CURRENT_DEPS_HASH}" ] || fail "无法计算 Python 依赖清单摘要"
+
+    DEPS_READY=0
+    if [ -f "${VENV_DIR}/.deps_done" ] \
+            && [ "$(cat "${VENV_DIR}/.deps_done" 2>/dev/null)" = "${CURRENT_DEPS_HASH}" ]; then
+        if "${PYTHON}" -m pip check >> "${TRIM_PKGVAR}/install.log" 2>&1 \
+                && "${PYTHON}" -c "import fastapi, uvicorn, sqlalchemy, pydantic" \
+                    >> "${TRIM_PKGVAR}/install.log" 2>&1; then
+            DEPS_READY=1
+            log "Python 依赖摘要未变化且自检通过，跳过重复安装"
+        fi
     fi
-    # 先升级 pip（仅第一个可达镜像，带超时；失败不阻塞主安装）
-    "${PYTHON}" -m pip install --upgrade pip \
-        -i "${PIP_MIRRORS[0]}" \
-        --trusted-host "$(pip_mirror_host "${PIP_MIRRORS[0]}")" \
-        --timeout "${PIP_TIMEOUT}" \
-        >> "${TRIM_PKGVAR}/install.log" 2>&1 || log "pip 升级失败（可忽略，继续安装依赖）"
-    pip_install "-r ${REQ_FILE}" \
-        || fail "Python 依赖安装失败，请检查网络后重试（详见安装日志）"
-    touch "${VENV_DIR}/.deps_done"
-    # 只清理在线 venv；自带运行时不清理（理由见 trim_venv_cache 注释）
-    trim_venv_cache "${VENV_DIR}"
+
+    if [ "${DEPS_READY}" != "1" ]; then
+        log "安装/修复 Python 依赖（依赖锁文件摘要：${CURRENT_DEPS_HASH}）..."
+        "${PYTHON}" -m pip install --upgrade pip \
+            -i "${PIP_MIRRORS[0]}" \
+            --trusted-host "$(pip_mirror_host "${PIP_MIRRORS[0]}")" \
+            --timeout "${PIP_TIMEOUT}" --retries "${PIP_RETRIES}" \
+            --disable-pip-version-check --no-input \
+            >> "${TRIM_PKGVAR}/install.log" 2>&1 || log "pip 升级失败，继续使用当前 pip"
+        pip_install -r "${REQ_FILE}" \
+            || fail "Python 依赖安装失败，请检查网络后重试（详见安装日志）"
+        if ! "${PYTHON}" -m pip check >> "${TRIM_PKGVAR}/install.log" 2>&1; then
+            fail "Python 依赖安装后校验失败，环境未标记为完成（详见安装日志）"
+        fi
+        if ! "${PYTHON}" -c "import fastapi, uvicorn, sqlalchemy, pydantic" \
+                >> "${TRIM_PKGVAR}/install.log" 2>&1; then
+            fail "Python 核心依赖导入失败，环境未标记为完成（详见安装日志）"
+        fi
+        printf '%s\n' "${CURRENT_DEPS_HASH}" > "${VENV_DIR}/.deps_done.tmp" \
+            && mv "${VENV_DIR}/.deps_done.tmp" "${VENV_DIR}/.deps_done" \
+            || fail "无法写入依赖完成标记"
+        trim_venv_cache "${VENV_DIR}"
+        log "Python 依赖安装与校验完成"
+    fi
 fi
 
 # 4. 初始化数据库 + 创建超级管理员
