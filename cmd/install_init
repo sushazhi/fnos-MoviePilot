@@ -7,13 +7,19 @@ set -u
 
 NODE_BIN="/var/apps/nodejs_v24/target/bin"
 
-# 检查依赖运行时是否存在。
-# 这里**不检查** fnOS 的 python312：本应用自带 CPython 3.14 运行时（app/python），
-# 根本用不上它，manifest 的 install_dep_apps 也已不再声明 python312 —— 否则用户
-# 会被强制安装一个完全用不到的运行时。
-# 注意本脚本运行在"包未解压"阶段，无法判断包里是否真的带了运行时，所以这里只能
-# 无条件放行；万一装的是未打包运行时的降级包，install_callback 阶段会用
-# fnOS python312 兜底并在失败时给出明确报错。
+# 安装前检查 fnOS Python 3.14 与 Node.js 运行时。包尚未解压，因此这里内联检测。
+PYTHON314=""
+for candidate in /var/apps/python314/target/bin/python3 /var/apps/python314/target/bin/python3.14 /usr/bin/python3.14 /usr/local/bin/python3.14; do
+    if [ -x "$candidate" ] && "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,14) else 1)' >/dev/null 2>&1; then
+        PYTHON314="$candidate"
+        break
+    fi
+done
+if [ -z "$PYTHON314" ]; then
+    echo "缺少兼容的 Python 3.14 运行时（请在 fnOS 应用中心安装 python314）" > "$TRIM_TEMP_LOGFILE"
+    exit 1
+fi
+
 if [ ! -x "$NODE_BIN/node" ]; then
     echo "缺少 Node.js 运行时（依赖 nodejs_v24 未安装）" > "$TRIM_TEMP_LOGFILE"
     exit 1
