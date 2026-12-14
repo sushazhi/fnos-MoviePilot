@@ -11,7 +11,8 @@ DATA_SHARE="${SHARE_PATHS%%:*}"
 [ -n "${DATA_SHARE}" ] || DATA_SHARE="${TRIM_PKGVAR}"
 BACKUP_DIR="${DATA_SHARE}/.moviepilot_backup"
 
-PYTHON_BIN="/var/apps/python312/target/bin/python3"
+PYTHON_BIN="$(mp_fnos_python 2>/dev/null || true)"
+[ -n "${PYTHON_BIN}" ] || PYTHON_BIN="/var/apps/python314/target/bin/python3"
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${TRIM_PKGVAR}/upgrade.log"; }
 
@@ -22,7 +23,7 @@ CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 # 运行时解析（顺序即优先级）：
 #   1. app/python          —— 构建时打包的自带 CPython 3.14 + 全部依赖
 #   2. app/venv            —— 历史版本打包的 venv（升级兼容）
-#   3. ${TRIM_PKGVAR}/venv —— 用 fnOS python312 在线创建（兜底）
+#   3. ${TRIM_PKGVAR}/venv —— 用 fnOS Python 3.14 创建
 BUNDLED_RUNTIME="${TRIM_APPDEST}/python"
 RUNTIME_BUNDLED=0
 if [ -x "${BUNDLED_RUNTIME}/bin/python3" ]; then
@@ -88,12 +89,23 @@ mp_env_ensure "${CONFIG_DIR}/app.env" "MP_GATEWAY_AUTOLOGIN" "0"
 mp_env_ensure_secret "${CONFIG_DIR}/app.env" "SECRET_KEY"
 mp_env_ensure_secret "${CONFIG_DIR}/app.env" "RESOURCE_SECRET_KEY"
 
+# 旧版持久化 venv 可能由 Python 3.12 创建；ABI 不兼容时必须重建。
+if [ "${RUNTIME_BUNDLED}" != "1" ] && [ -x "${VENV_DIR}/bin/python" ] \
+        && ! "${VENV_DIR}/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,14) else 1)' >/dev/null 2>&1; then
+    log "检测到旧 venv 不是 Python 3.14，重建环境"
+    rm -rf "${VENV_DIR}"
+fi
+
 # venv 不存在时先创建：从"内嵌运行时"的包升级到"在线安装"的包时，VENV_DIR 会
 # 指向从未创建过的 ${TRIM_PKGVAR}/venv，后续 pip 调用会让所有镜像源都失败并
 # 中断升级。自带运行时（RUNTIME_BUNDLED=1）自带解释器，无需建 venv。
 if [ "${RUNTIME_BUNDLED}" != "1" ] \
         && [ ! -x "${VENV_DIR}/bin/python3" ] && [ ! -x "${VENV_DIR}/bin/python" ]; then
-    log "venv 不存在，创建：${VENV_DIR}"
+    if ! "${PYTHON_BIN}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,14) else 1)' >/dev/null 2>&1; then
+        echo "升级失败：需要 fnOS Python 3.14（${PYTHON_BIN}）" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    fi
+    log "Python 3.14 venv 不存在，创建：${VENV_DIR}"
     "${PYTHON_BIN}" -m venv "${VENV_DIR}" >> "${TRIM_PKGVAR}/upgrade.log" 2>&1 || {
         {
             echo "升级失败：Python 虚拟环境创建失败（${VENV_DIR}）"
