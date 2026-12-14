@@ -16,7 +16,7 @@ MoviePilot fnOS 主管进程
 环境变量：
   MP_SRC / VENV_DIR / BIN_DIR / FRONTEND_DIR / CONFIG_DIR
   BACKEND_PORT / FRONTEND_PORT / GATEWAY_SOCK / LOG_FILE
-  PYTHON_BIN（系统 python312，用于启动代理）
+  PYTHON_BIN（系统 Python 3.14，用于启动代理）
   SHARE_LOG（可选，额外写日志到共享目录，便于诊断）
   MP_MALLOC_TUNING / MP_USE_JEMALLOC / MP_JEMALLOC_PATH（内存调优，见 _malloc_env）
   MP_MEM_LIMIT_MB（后端内存上限；0=按机器总内存 25% 自适应，负数=关闭看门狗）
