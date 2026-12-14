@@ -11,7 +11,7 @@ fnos-MoviePilot —— 本软件包整体以 GNU General Public License v3.0 (GP
   3. 上游 MoviePilot-Frontend（jxxghp，GPL-3.0）：前端产物，打包于 app/frontend/。
   4. 上游 MoviePilot-Resources（jxxghp，GPL-3.0）：站点资源。
   5. 自带 CPython 运行时（python-build-standalone，CPython 为 PSF-2.0；
-     python-build-standalone 自身脚本为 MPL-2.0），打包于 app/python/。
+     Python 运行时由 fnOS 的 python314 应用提供。
   6. 依赖锁定/安装工具 uv（astral-sh，MIT 或 Apache-2.0）。
   7. 运行时依赖 Node.js（fnOS 应用中心提供，MIT）供前端静态服务。
 
