@@ -6,7 +6,7 @@
 
 - **原生运行**：不依赖 Docker，直接在 fnOS 上以 Python + Node.js 运行
 - **统一网关接入**：通过 fnOS 统一网关 + 反向代理嵌入桌面 iframe，自动校验 NAS 登录态
-- **自带 Python 运行时**：随包分发 CPython 3.14 与全部依赖，**安装时零联网、零编译**
+- **系统 Python 运行时**：使用 fnOS 提供的 CPython 3.14，第三方依赖安装到独立 venv，不污染系统环境
 - **SQLite 数据库**：默认 SQLite，无需额外安装 PostgreSQL
 - **重启即升级**：应用每次启动前自动检查上游 Release 并就地更新，无需重新构建 fpk
 - **生命周期管理**：安装向导、启停控制、升级数据备份/恢复、卸载数据保留/删除
@@ -17,8 +17,8 @@
 |------|------|
 | 系统 | 飞牛 fnOS |
 | 架构 | `amd64` 或 `arm64`（分别构建，不可混用） |
-| 运行时 | Node.js `nodejs_v24`（应用中心自动依赖安装）；Python 已自带 |
-| 构建 | 打 `--with-runtime` 包需 **Linux/macOS** 构建机，且架构与目标 NAS 一致 |
+| 运行时 | Python `python314`、Node.js `nodejs_v24`（应用中心自动依赖安装） |
+| 构建 | Windows / Linux / macOS 均可构建；不再下载或打包 Python 解释器 |
 
 ## 安装
 
@@ -30,7 +30,7 @@ appcenter-cli install-fpk moviepilot-<version>-amd64.fpk
 
 安装向导会收集**超级管理员用户名 / 密码**、**后端端口**（默认 3002）、**前端端口**（默认 3005）。安装时自动初始化 SQLite 数据库并创建管理员。
 
-> 请使用 CI 产物或 Linux/macOS 上带 `--with-runtime` 构建的包。未自带运行时的包安装时会尝试用 fnOS `python312` 建 venv 装依赖，但上游要求 `>= 3.14`，这条路径实际不可用，仅作本地开发降级。
+> 安装时需确保 fnOS 的 `python314` 依赖已安装。首次安装会在 `TRIM_PKGVAR/venv` 创建独立虚拟环境，并根据包内 `requirements.lock.txt` 安装依赖，因此首次安装需要 NAS 能访问 PyPI 镜像。
 
 ## 使用
 
