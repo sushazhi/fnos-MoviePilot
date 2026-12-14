@@ -25,6 +25,13 @@ assert "mp_fnos_python" in lib and "/var/apps/python314/target/bin/python3" in l
 assert "python -m venv" not in install  # always invoke the resolved interpreter
 assert '"${PYTHON_BIN}" -m venv "${VENV_DIR}"' in install
 assert "requirements.lock.txt" in install
+assert 'CURRENT_DEPS_HASH="$(sha256sum "${REQ_FILE}"' in install
+assert '[ "$(cat "${VENV_DIR}/.deps_done"' in install
+assert 'pip_install -r "${REQ_FILE}"' in install
+assert "CURRENT_DEPS_HASH" in upgrade
+assert '"${PYTHON}" -m pip check' in upgrade
+assert 'mv "${VENV_DIR}/.deps_done.tmp" "${VENV_DIR}/.deps_done"' in install
+assert 'mv "${VENV_DIR}/.deps_done.tmp" "${VENV_DIR}/.deps_done"' in upgrade
 assert "sys.version_info >= (3,14)" in install
 assert "sys.version_info >= (3,14)" in upgrade
 assert '"${PYTHON_BIN}" -m venv "${VENV_DIR}"' in upgrade
