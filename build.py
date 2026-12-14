@@ -1712,9 +1712,7 @@ def main():
                              "Windows 上缺省则不裁剪（保留全部变体以保证兼容）")
     parser.add_argument("--with-runtime", "--with-venv", dest="with_runtime",
                         action="store_true",
-                        help="把自带 Python 3.14 运行时与全部依赖一起打包进 fpk"
-                             "（安装时完全不联网；仅 Linux/macOS 可用）。"
-                             "--with-venv 为兼容旧命令保留的别名")
+                        help="已弃用：兼容旧命令，新包始终使用 fnOS Python 3.14 + 独立 venv")
     parser.add_argument("--no-build", dest="no_build", action="store_true",
                         help="兼容旧命令；新构建仅导出依赖锁文件，不在构建机安装依赖")
     sign_group = parser.add_mutually_exclusive_group()
@@ -1736,6 +1734,22 @@ def main():
         log(f"==> 目标架构: {target_arch}（构建机 {get_platform()}/{get_platform_arch()}）")
     else:
         log("==> 目标架构: 未显式指定（Windows 本地构建），sites 原生变体将全部保留")
+
+    if args.clean and BUILD_DIR.exists():
+        shutil.rmtree(BUILD_DIR)
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+
+    if not args.skip_mp:
+        fetch_moviepilot(args.force)
+    if not args.skip_fe:
+        fetch_frontend(args.force)
+    fetch_resources(args.force)
+
+    # 新包不携带 Python；只导出锁定依赖清单，供 NAS 首次安装到独立 venv。
+    if not (MP_DIR / "pyproject.toml").exists():
+        log("错误: 缺少 MoviePilot pyproject.toml，无法生成依赖锁定清单")
+        sys.exit(1)
+    export_lock_requirements(_ensure_uv(), MP_DIR)
 
     if args.with_runtime:
         log("提示: --with-runtime 已弃用；新包统一使用 fnOS 系统 Python 3.14 + 独立 venv。")
