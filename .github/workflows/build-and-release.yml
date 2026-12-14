@@ -111,6 +111,11 @@ jobs:
           echo "FNPACK_CRT=$SIG_DIR/developer.crt" >> "$GITHUB_ENV"
           echo "SIGNED_PACKAGE=1" >> "$GITHUB_ENV"
 
+      - name: Validate system Python 3.14 migration
+        run: |
+          python tools/system_python_smoke.py
+          bash -n cmd/install_init cmd/install_callback cmd/upgrade_callback cmd/lib.sh cmd/main cmd/config_callback
+
       - name: Build .fpk (system Python 3.14)
         # 不将 Python 解释器或第三方依赖打进包；仅携带从上游 uv.lock 导出的
         # requirements.lock.txt，安装时在 NAS 本机创建 venv，确保原生 wheel 与 ABI 匹配。
