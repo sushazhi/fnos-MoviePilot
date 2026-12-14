@@ -41,7 +41,7 @@ fnos-MoviePilot 第三方组件许可清单
   许可证 : MIT
   仓库   : https://github.com/nodejs/node
 
-Python 依赖（app/python/lib/python3.14/site-packages）
+Python 依赖（安装时进入 TRIM_PKGVAR/venv）
 ------------------------------------------------------
 
 截至构建时，site-packages 内含数百个第三方包（fastapi、uvicorn、sqlalchemy、
@@ -49,8 +49,8 @@ pydantic、pydantic_core、orjson、langchain、anitopy、pinyin2hanzi 等），
 许可多为 MIT / BSD / Apache-2.0 / MPL-2.0，均兼容 GPL-3.0。
 
 完整且权威的逐包许可证文本位于 fpk 内各包的元数据目录：
-    app/python/lib/python3.14/site-packages/<pkg>-<version>.dist-info/METADATA
-    app/python/lib/python3.14/site-packages/<pkg>-<version>.dist-info/LICENSE
+    TRIM_PKGVAR/venv/lib/python3.14/site-packages/<pkg>-<version>.dist-info/METADATA
+    TRIM_PKGVAR/venv/lib/python3.14/site-packages/<pkg>-<version>.dist-info/LICENSE
 
 （若需统一汇总，可在构建期从上述 dist-info 抽取生成；本文件为人工维护的
 主要组件清单。）
