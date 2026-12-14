@@ -2,7 +2,7 @@ name: Build and Release MoviePilot for fnOS
 
 # 触发说明：
 #   push tags      —— 唯一的"构建并发布"入口。分支推送不触发：单架构要跑十几分钟、
-#                     产物 250 MB 且自带整个 Python 运行时，每次提交都跑纯属浪费配额。
+#                     产物包含 Python 依赖清单但不再自带 Python 运行时，每次提交都跑纯属浪费配额。
 #   workflow_dispatch —— 手动跑，只构建不发布（release job 有 tag 守卫）。
 #                     也是 check-upstream.yml 的派发入口（定时任务用 GITHUB_TOKEN 推的
 #                     tag 不会触发本 workflow，见 check-upstream.yml 文件头）。
@@ -21,8 +21,7 @@ jobs:
   build:
     name: Build MoviePilot - ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    # 自带运行时要把 langchain 全家桶 + boto3/google-genai/anthropic/openai 等
-    # 数百 MB 依赖下载并装入 site-packages，比原来的 48 秒构建慢得多，放宽超时。
+    # 构建阶段只导出锁定依赖，不安装后端依赖，缩短 CI 时间。
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -112,26 +111,15 @@ jobs:
           echo "FNPACK_CRT=$SIG_DIR/developer.crt" >> "$GITHUB_ENV"
           echo "SIGNED_PACKAGE=1" >> "$GITHUB_ENV"
 
-      - name: Build .fpk (with bundled Python 3.14 runtime)
-        # --with-runtime 会：
-        #   1. 下载 astral-sh/python-build-standalone 的可重定位 CPython 3.14.8
-        #      （*install_only_stripped*，arm64 约 30 MB / amd64 约 35 MB）
-        #   2. 用 uv 从 MoviePilot 的 uv.lock 导出 runtime-standard 组需求，
-        #      再装进该解释器的 site-packages（优先预编译 wheel，缺失才源码构建；
-        #      anitopy / pinyin2hanzi 等纯 Python 包只有 sdist，不能 --no-build 一刀切）
-        #   3. 把整个解释器目录随包发布 → 真机安装时零联网、零编译
-        # 之所以自带解释器而非 venv：venv 的 bin/python 是指向构建机绝对路径的
-        # 符号链接、pyvenv.cfg 也含构建机路径，搬到 NAS 必然失效。
-        # 之所以不用 fnOS 的 python312：MoviePilot V3 要求 requires-python >= 3.14。
-        # 在 ubuntu runner 上构建，架构与目标 NAS 一致（arm64/amd64）；
-        # --arch 显式声明目标架构，据此裁剪 sites 原生变体（只保留匹配的那一个）。
-        # build.py 自动在 .local-build/pkg 组装干净目录树再打包。
+      - name: Build .fpk (system Python 3.14)
+        # 不将 Python 解释器或第三方依赖打进包；仅携带从上游 uv.lock 导出的
+        # requirements.lock.txt，安装时在 NAS 本机创建 venv，确保原生 wheel 与 ABI 匹配。
         # 上一步备好证书时加 --sign：严格要求签名，证书不可用就直接失败，
         # 不静默退回未签名包（否则发完版才发现上架材料没有签名）。
         run: |
           SIGN_FLAG=""
           if [ "${SIGNED_PACKAGE:-0}" = "1" ]; then SIGN_FLAG="--sign"; fi
-          python build.py --with-runtime --arch ${{ matrix.arch }} $SIGN_FLAG
+          python build.py --arch ${{ matrix.arch }} $SIGN_FLAG
 
           if [ ! -f "moviepilot-${APP_VERSION}.fpk" ]; then
             echo "ERROR: fnpack did not generate moviepilot-${APP_VERSION}.fpk"
@@ -158,11 +146,7 @@ jobs:
           echo "META-INF:"
           tar -tzf "${PACKAGE_NAME}" | grep '^META-INF/'
 
-      - name: Verify bundled runtime and platform inside .fpk
-        # 回归护栏：防止再次出现「CI 全绿但包里没有依赖」的静默失败。
-        # .fpk 是 gzip tar，内含 app.tgz，需要嵌套解开检查。
-        # 校验方式刻意用"实际执行包里的解释器 + importlib.metadata"而不是 ls 通配：
-        # dist-info 目录名大小写与包名并不一致（如 SQLAlchemy），通配极易误判。
+      - name: Verify package contents and platform
         run: |
           set -e
           WORK=$(mktemp -d)
@@ -170,64 +154,26 @@ jobs:
           mkdir -p "$WORK/app"
           tar -xzf "$WORK/app.tgz" -C "$WORK/app"
 
-          # 分架构包的 platform 声明必须与本次架构一致（amd64 -> x86、arm64 -> arm）。
-          # 声明 all 或另一架构，审核侧会按错误的适用范围理解这份包（官方 FAQ：
-          # all 不会让应用自动兼容两种架构），装机时应用中心也不会按真实架构筛选。
-          if [ ! -f "$WORK/manifest" ]; then
-            echo "ERROR: 包内缺少 manifest"
-            exit 1
-          fi
           EXPECTED_PLATFORM=$([ "${{ matrix.arch }}" = "arm64" ] && echo arm || echo x86)
           ACTUAL_PLATFORM=$(grep -E '^[[:space:]]*platform[[:space:]]*=' "$WORK/manifest" \
             | head -n1 | sed 's/^[^=]*=[[:space:]]*//' | tr -d '[:space:]"')
           if [ "$ACTUAL_PLATFORM" != "$EXPECTED_PLATFORM" ]; then
-            echo "::error::包内 manifest platform=${ACTUAL_PLATFORM:-<缺失>}，应为 ${EXPECTED_PLATFORM}（${{ matrix.arch }}）"
+            echo "::error::manifest platform=${ACTUAL_PLATFORM:-<missing>}，应为 ${EXPECTED_PLATFORM}"
+            exit 1
+          fi
+
+          if [ -e "$WORK/app/python" ]; then
+            echo "::error::新包不应包含 app/python（Python 运行时必须由 fnOS 提供）"
+            exit 1
+          fi
+          if [ ! -s "$WORK/app/mp/requirements.lock.txt" ]; then
+            echo "::error::缺少 app/mp/requirements.lock.txt"
             exit 1
           fi
           echo "manifest platform: ${ACTUAL_PLATFORM}"
-
-          PY="$WORK/app/python/bin/python3"
-          if [ ! -x "$PY" ]; then
-            echo "ERROR: bundled interpreter missing: app/python/bin/python3"
-            exit 1
-          fi
-          SITE=$(ls -d "$WORK/app"/python/lib/python3.*/site-packages 2>/dev/null | head -n1)
-          if [ -z "$SITE" ]; then
-            echo "ERROR: bundled site-packages missing"
-            exit 1
-          fi
-          echo "site-packages: $SITE"
-
-          "$PY" - <<'PYEOF'
-          import importlib.metadata as md
-          import sys
-
-          print("interpreter :", sys.version.split()[0], "|", sys.executable)
-
-          # 覆盖纯 Python / Rust 扩展 / C 扩展三类，外加一个精确 pin 的包
-          required = [
-              "fastapi", "uvicorn", "sqlalchemy", "pydantic", "pydantic-core",
-              "orjson", "cryptography", "pillow", "lxml", "psycopg2-binary",
-              "langchain", "boto3",
-          ]
-          missing = []
-          for name in required:
-              try:
-                  md.version(name)
-              except md.PackageNotFoundError:
-                  missing.append(name)
-          if missing:
-              print("ERROR: missing distributions:", ", ".join(missing))
-              sys.exit(1)
-
-          # 真正 import 一遍，确保原生扩展的 .so 能被加载
-          import fastapi, uvicorn, sqlalchemy, pydantic, pydantic_core, orjson  # noqa
-          print("import check: OK")
-          print("distributions:", len(list(md.distributions())))
-          PYEOF
-
-          echo "app/python size : $(du -sh "$WORK/app/python" | cut -f1)"
-          echo "OK: bundled runtime verified"
+          echo "requirements.lock.txt: $(wc -l < "$WORK/app/mp/requirements.lock.txt") lines"
+          echo "app payload size: $(du -sh "$WORK/app" | cut -f1)"
+          echo "OK: no bundled Python runtime; dependency lockfile present"
 
       - name: Create SHA256 checksums
         run: |
@@ -250,7 +196,7 @@ jobs:
 
           **Version:** ${{ env.APP_VERSION }}
           **Architecture:** ${{ matrix.arch }}
-          **Bundled runtime:** CPython 3.14.8 (python-build-standalone, 安装时无需联网)
+          **Python runtime:** fnOS system Python 3.14 + persistent isolated venv
           **Package size:** $(du -h "${PACKAGE_NAME}" | cut -f1)
 
           **Git Info:**
