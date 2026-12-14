@@ -13,8 +13,7 @@ CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 # shellcheck source=lib.sh
 . "${CMD_DIR}/lib.sh" 2>/dev/null || true
 
-# 运行时解析：优先构建时打包的自带 Python 3.14（app/python），其次历史版本的
-# venv，最后安装时在线创建的 venv。lib.sh 缺失时退回内联判断。
+# 运行时解析：优先持久化独立 venv；旧版 app/python 运行时仍兼容。lib.sh 缺失时退回内联判断。
 if command -v mp_runtime_dir >/dev/null 2>&1; then
     VENV_DIR="$(mp_runtime_dir || echo "${TRIM_PKGVAR}/venv")"
     APP_PYTHON="$(mp_app_python || echo "${VENV_DIR}/bin/python")"
