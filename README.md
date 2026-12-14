@@ -268,6 +268,7 @@ python tools/resources_smoke.py
 python tools/plugins_smoke.py     # 插件源码持久化（软链不受装包/自更新影响）
 python tools/supervisor_smoke.py
 python tools/pkgsize_smoke.py
+python tools/system_python_smoke.py  # 系统 Python 3.14 + 独立 venv 契约
 python tools/platform_smoke.py    # 包内 manifest platform 按架构填写（含 CI 核对契约）
 python tools/signing_smoke.py     # 开发者证书签名：决策规则、签名包完整性、CI 契约
 python tools/cmd_env_smoke.py     # 需 bash
