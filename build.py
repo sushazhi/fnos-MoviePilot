@@ -25,10 +25,8 @@ MoviePilot fnOS 应用 跨平台构建脚本（推荐，Windows / Linux / macOS 
   python build.py --skip-mp        # 跳过下载后端源码
   python build.py --skip-fe        # 跳过下载前端
   python build.py --arch arm64     # 显式指定目标架构（用于裁剪 sites 原生变体）
-  python build.py --with-runtime --arch arm64
-                                   # 打包自带 Python 3.14 运行时与全部依赖
-  python build.py --with-runtime --no-build
-                                   # 严格模式：禁止源码构建，只用预编译 wheel
+  python build.py --arch arm64
+                                   # 目标架构；Python 运行时由 fnOS 提供
   python build.py --sign           # 必须签名（没有可用证书就报错退出）
   python build.py --nosign         # 不签名（仅本地调试，官方不接受上架）
   python build.py --sign --key D:\\signing\\developer.key --cert D:\\signing\\developer.crt
@@ -111,7 +109,7 @@ PROXIES = (
 )
 
 # 自带 Python 运行时：MoviePilot V3 的 pyproject 要求 requires-python >=3.14，
-# 而 fnOS 应用中心只提供 python312，所以必须自带解释器（官方 Docker 镜像同样自带
+# fnOS 已提供 Python 3.14，因此不再需要自带解释器（官方 Docker 镜像同样自带
 # /opt/python）。运行时版本与打包产物必须一致，sites 原生变体也按它来挑。
 PYTHON_VERSION = "3.14"
 PYTHON_FULL_VERSION = "3.14.8"
@@ -219,7 +217,7 @@ def get_runtime_pyver():
     """返回自带运行时的 Python 版本号，如 "314"。
 
     刻意**不再**从 manifest 的 install_dep_apps 读取：那声明的是 fnOS 提供的
-    运行时（只有 python312），而本应用自带 Python 3.14 运行。sites 原生变体
+    运行时由 fnOS 提供 Python 3.14。sites 原生变体
     必须按自带版本挑，否则会选出 ABI 不匹配的 .so。
     """
     return PYTHON_VERSION.replace(".", "")
@@ -1266,7 +1264,7 @@ def prepare_pkg(include_runtime, target_arch=None):
         copy_tree_preserving_links(PYTHON_DIR, pkg_app / "python")
         _audit_runtime_links(pkg_app / "python")
     elif include_runtime:
-        log("警告: 缺少自带 Python 运行时 app/python，安装时将退回 fnOS python312 在线装依赖")
+        log("提示: 新包使用 fnOS Python 3.14，依赖在安装时写入独立 venv")
 
     # 4. 锁定依赖清单随包分发：NAS 端在线补装时用它（上游 V3 已无 requirements.txt）
     lock = BUILD_DIR / "requirements.lock.txt"
@@ -1694,7 +1692,7 @@ def build_fpk(fnpack_bin, include_runtime, target_arch=None,
     else:
         log("未找到构建产物 moviepilot.fpk")
         sys.exit(1)
-    # 复核签名 + 自带解释器可执行位：产物已经出炉，但"签了没签"「装了能不能跑」
+    # 复核签名 + 产物已经出炉，但"签了没签"「装了能不能跑」
     # 必须在这里判定，否则会在上架审核或真机上才暴露。中间目录先清掉 —— 复核只需要
     # 最终产物，失败时（sys.exit）也不该在项目里留一份 pkg/ 垃圾。
     if PKG_DIR.exists():
