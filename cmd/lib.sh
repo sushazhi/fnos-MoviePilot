@@ -310,7 +310,8 @@ SUPERUSER_PASSWORD=${wizard_superuser_password:-}
 # mp_updater.py 的 DEFAULT_PROXIES（先直连、超时再按镜像顺序降级）。
 GITHUB_PROXY=https://gh-proxy.com/
 # 额外加速前缀（更新器专用，逗号分隔，按顺序降级）：内置列表失效时改这里即可，无需改代码
-GITHUB_PROXY_MIRRORS=https://v4.gh-proxy.org/,https://ghfast.top/,https://ghproxy.imciel.com/
+# 2026-12-15 实测：ghfast.top / ghproxy.imciel.com 20s 内连 TCP 都建不起来，已移除
+GITHUB_PROXY_MIRRORS=https://gh-proxy.com/,https://v4.gh-proxy.org/
 # 自动更新：应用每次启动（重启）前检查上游 Release 并就地升级，无需重新构建安装包
 MP_AUTO_UPDATE=1
 # 更新通道：release=仅正式版 / prerelease=含测试版 / off=关闭

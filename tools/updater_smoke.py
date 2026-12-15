@@ -322,7 +322,8 @@ def scenario_g():
     """
     print("\n=== 场景 G：命令行参数契约（与 cmd/main 保持一致）===")
     script = ROOT / "app" / "bin" / "mp_updater.py"
-    expected = ["--check", "--rollback", "--force", "--auto", "--resources"]
+    expected = ["--check", "--rollback", "--force", "--auto", "--resources",
+                "--stage", "--apply-staged"]
 
     # 1) 直接解析 argparse 定义，而不真的执行各开关：
     #    --force / --rollback 会真的联网下载或回滚，跑起来既慢又不确定。
@@ -459,27 +460,41 @@ def scenario_h():
     os.environ.pop("GITHUB_PROXY_MIRRORS", None)
     os.environ.pop("GITHUB_PROXY", None)
 
-    # 内置列表的**顺序**是契约。参照同作者的 fnos-qbittorrent（gateway-proxy.py 的
-    # UPDATE_MIRRORS），且本机实测支撑这个顺序：
-    #   gh-proxy.com      整包 64.8s 唯一完整成功（0.61 MB/s）
-    #   v4.gh-proxy.org   整包 174s 读超时（与 gh-proxy.com 同后端，节点备份）
-    #   gh.dpik.top       整包 258s 只收到 0.38MB（首段快、长连接掉速到 0）
-    # 不进列表的：ghfast.top（对 jxxghp/* 全量 403）、ghproxy.imciel.com（0.02 MB/s）。
+    # 内置列表的**顺序**是契约，且必须按实测收敛（镜像会死，留着死的就是每轮
+    # 白等一个探测周期）。2026-12-15 本机复核（40.2MB 真实前端包，家宽）：
+    #   gh-proxy.com      0.11~0.13 MB/s 可用
+    #   v4.gh-proxy.org   0.18 MB/s 可用（与上一条同一后端，节点切换）
+    #   ghfast.top        20s 内 TCP 建不起来（HTTP 000）
+    #   ghproxy.imciel.com 20s 内 TCP 建不起来（HTTP 000）
     # 用真实常量比较，避免改常量时测试跟着一起改 —— 但顺序本身必须被钉住，
     # 否则"顺手把旧的第一名挪回来"就会让每次更新先卡在没有整包能力的通道上。
-    check("H20 加速源清单与参照文件逐项一致",
+    check("H20 加速源清单与实测结果逐项一致",
           mod.DEFAULT_PROXIES == ("https://gh-proxy.com/",
-                                  "https://v4.gh-proxy.org/",
-                                  "https://ghfast.top/",
-                                  "https://ghproxy.imciel.com/")
+                                  "https://v4.gh-proxy.org/")
           and all(p.endswith("/") for p in mod.DEFAULT_PROXIES),
           str(mod.DEFAULT_PROXIES))
 
-    # H20b 已淘汰的 gh.dpik.top 不得重新出现在列表里：本机实测 39.8MB 包 258s
-    # 只收到 0.38MB（长连接掉速到 0），留着只会白等一个失败周期。
-    check("H20b gh.dpik.top 已从加速源移除",
-          all("gh.dpik.top" not in p for p in mod.DEFAULT_PROXIES),
+    # H20b 已淘汰的镜像不得重新出现在列表里：gh.dpik.top 长连接掉速到 0，
+    # ghfast.top / ghproxy.imciel.com 连 TCP 都建不起来。留着只会白等一个
+    # 探测周期 —— 而这正是"重启检查更新要等好几分钟"的一半原因。
+    check("H20b 死镜像已从加速源移除",
+          all(m not in p for p in mod.DEFAULT_PROXIES
+              for m in ("gh.dpik.top", "ghfast.top", "ghproxy.imciel.com")),
           str(mod.DEFAULT_PROXIES))
+
+    # H20c 死镜像进黑名单：老安装的 app.env 里 GITHUB_PROXY_MIRRORS 仍写着它们
+    # （lib.sh 的 here-doc 只在全新安装时写一次，升级时刻意不覆盖），只改默认列表
+    # 救不了已装用户 —— 必须由 Config.proxies 在末尾按主机名过滤掉。
+    os.environ["GITHUB_PROXY_MIRRORS"] = ("https://ghfast.top/,"
+                                          "https://ghproxy.imciel.com/,"
+                                          "https://gh-proxy.com/")
+    _p = mod.Config().proxies
+    os.environ.pop("GITHUB_PROXY_MIRRORS", None)
+    check("H20c app.env 里残留的死镜像被过滤",
+          all(m not in p for p in _p
+              for m in ("ghfast.top", "ghproxy.imciel.com"))
+          and "https://gh-proxy.com/" in _p,
+          str(_p))
 
     # 只有带 v4. 前缀的子域可用，裸 gh-proxy.org 基本不通 —— 写错就整条通道失效。
     # （gh-proxy.com 是独立域名，不受这条约束；这里只校验 gh-proxy.org 系列。）
@@ -1328,6 +1343,97 @@ def scenario_dl():
         shutil.rmtree(probe_root, ignore_errors=True)
 
 
+def scenario_l():
+    """L 两段式更新：后台 --stage 下载、启动 --apply-staged 安装。
+
+    为什么要拆：下载是整轮里唯一慢的一环（实测直连 objects.githubusercontent.com
+    只有 7KB/s，可用镜像 0.1~0.2MB/s，40MB 前端包 4~6 分钟）。它挂在启动路径上时，
+    这段时间应用是停着的 —— 用户看到的就是"重启要等好几分钟"。
+    这里钉住"下载阶段不碰运行中的代码"和"安装阶段不联网也能装完"两条。
+    """
+    print("\n=== 场景 L：两段式更新（--stage / --apply-staged）===")
+    mp, fe, cfgdir = build_sandbox()
+    cfg = mod.Config()
+    mod.smoke_test = lambda c: None
+    real_install = mod.install_dependencies
+    mod.install_dependencies = lambda c, pins: True
+    args = Namespace(check=False, rollback=False, force=True, auto=True)
+
+    check("L1 没有暂存包时 apply-staged 直接放行（启动路径不能因此失败）",
+          mod.do_apply_staged(cfg, args) == mod.EXIT_OK)
+    check("L2 没有暂存包时不动版本",
+          "APP_VERSION = 'v3.0.3'" in (mp / "version.py").read_text(encoding="utf-8"))
+
+    # 下载与版本发现全部打桩：这段用例不能在 Windows 上真去连 GitHub。
+    backend_zip = SANDBOX / "backend.zip"
+    frontend_zip = SANDBOX / "frontend.zip"
+    real_retry, real_latest = mod._retry_zip, mod.fetch_latest_release
+
+    def fake_retry(url, dest_dir, proxies, what):
+        src = frontend_zip if "Frontend" in url else backend_zip
+        return mod.extract_zip(src, dest_dir)
+
+    mod._retry_zip = fake_retry
+    mod.fetch_latest_release = lambda c: ("v3.0.4", {"name": "v3.0.4"})
+    try:
+        old_main = (mp / "app" / "main.py").read_text(encoding="utf-8")
+        rc = mod.do_stage(cfg, args)
+        check("L3 --stage 返回 12（已就绪，未替换任何文件）",
+              rc == mod.EXIT_STAGED, f"rc={rc}")
+        data = mod.staging_manifest(cfg)
+        check("L4 暂存清单已写入且版本正确",
+              bool(data) and data.get("version") == "v3.0.4", str(data))
+        check("L5 --stage 不改动正在运行的代码",
+              (mp / "app" / "main.py").read_text(encoding="utf-8") == old_main
+              and "APP_VERSION = 'v3.0.3'" in (mp / "version.py").read_text(encoding="utf-8"))
+        check("L6 清单记明依赖已预装、前端已下载、路径为相对路径",
+              bool(data) and data.get("deps_ready") is True
+              and bool(data.get("frontend")) and not str(data.get("backend")).startswith("/")
+              and "\\" not in str(data.get("backend")), str(data))
+
+        # 安装阶段：把 _retry_zip 恢复成"一用就报错"的桩，证明它全程不联网
+        def no_network(*a, **k):
+            raise AssertionError("--apply-staged 不得联网下载")
+
+        mod._retry_zip = no_network
+        rc = mod.do_apply_staged(cfg, args)
+        check("L7 --apply-staged 返回 10（已更新）", rc == mod.EXIT_UPDATED, f"rc={rc}")
+        check("L8 后端已升级到暂存版本",
+              "APP_VERSION = 'v3.0.4'" in (mp / "version.py").read_text(encoding="utf-8"))
+        check("L9 前端已替换为暂存包内容",
+              "new" in (fe / "index.html").read_text(encoding="utf-8"))
+        check("L10 安装成功后暂存区被清空", mod.staging_manifest(cfg) is None)
+        check("L11 状态里不再有 staged 标记", "staged" not in mod.load_state(cfg))
+        check("L12 再跑一次 apply-staged 静默放行（不重复安装）",
+              mod.do_apply_staged(cfg, args) == mod.EXIT_OK)
+
+        # L13 清单在、包被删：宁可这次不装，也不能装出半新半旧的树
+        mp2, fe2, _ = build_sandbox()
+        cfg2 = mod.Config()
+        mod.write_staging_manifest(cfg2, {"version": "v3.0.4", "root": "v3.0.4",
+                                         "backend": "src", "deps_ready": True})
+        rc = mod.do_apply_staged(cfg2, args)
+        check("L13 暂存目录残缺时失败并清理（不留半新半旧的树）",
+              rc == mod.EXIT_FAILED and mod.staging_manifest(cfg2) is None, f"rc={rc}")
+        check("L14 残缺包不改动运行中的版本",
+              "APP_VERSION = 'v3.0.3'" in (mp2 / "version.py").read_text(encoding="utf-8"))
+
+        # L15 自检预算必须被外层 timeout 压住：否则会被 kill 在"树已替换、状态未写"
+        # 的中间态（cmd/main 用 `timeout MP_APPLY_TIMEOUT` 包着本进程）。
+        os.environ["MP_UPDATER_TIMEOUT"] = "300"
+        _b = mod._self_timeout(600)
+        check("L15 自检预算按外层超时收敛", 15 <= _b < 600, f"budget={_b}")
+        os.environ["MP_UPDATER_TIMEOUT"] = "60"
+        check("L16 外层窗口更小时预算跟着缩", mod._self_timeout(600) <= 60,
+              f"budget={mod._self_timeout(600)}")
+        os.environ.pop("MP_UPDATER_TIMEOUT", None)
+        check("L17 没有外层超时时用默认值", mod._self_timeout(180) == 180)
+    finally:
+        mod._retry_zip = real_retry
+        mod.fetch_latest_release = real_latest
+        mod.install_dependencies = real_install
+
+
 if __name__ == "__main__":
     mod._real_smoke_test = mod.smoke_test
     scenario_a()
@@ -1348,5 +1454,6 @@ if __name__ == "__main__":
     scenario_i()
     scenario_j()
     scenario_k()
+    scenario_l()
     print("\n" + ("全部通过" if not FAILS else f"失败 {len(FAILS)} 项: {FAILS}"))
     sys.exit(1 if FAILS else 0)

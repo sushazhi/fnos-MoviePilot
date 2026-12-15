@@ -333,14 +333,34 @@ def contract_checks() -> None:
           '"field": "wizard_gateway_autologin"' in wizard
           and '"initValue": "0"' in wizard.split("wizard_gateway_autologin")[1][:400])
     # M. 重启路径必须真的调用资源同步，否则"重启即同步"只是文档里的一句话。
-    check("M. cmd/main 启动路径调用 --resources 同步",
-          "--resources" in main and "run_updater --resources --auto" in main)
-    # M. 资源同步失败不得阻塞启动：调用点必须 `|| true`（与主程序更新一致）。
+    #    资源包很小，但同样要联网：默认扔后台（run_updater_bg），应用先起来。
+    check("M. cmd/main 启动路径调用 --resources 同步（默认后台）",
+          "--resources" in main
+          and 'run_updater_bg "$MP_RESOURCES_TIMEOUT" --resources --auto' in main)
+    # M. 资源缺失（repair_resources 非 0）时后端根本起不来，那种情况必须前台等：
+    #    兜底调用点要 `|| true`，不能把启动判失败。
     check("M. cmd/main 资源同步失败不阻塞启动",
-          "run_updater --resources --auto || true" in main)
+          'run_updater "$MP_RESOURCES_TIMEOUT" --resources --auto || true' in main)
     # M. run_updater 必须把 rc=11 当成功（不补 stdio、不打印"未完成"）。
     check("M. run_updater 把 11 视为成功退出码",
           '[ "$rc" != "11" ]' in main and '11)  log "==> 已更新站点资源' in main)
+    # P. 两段式自更新：启动前只装本地暂存包（不联网），应用起来之后才后台下载。
+    #    顺序是契约 —— 反过来就又变成"重启等下载"，正是这次要修的问题。
+    _i_apply = main.find("--apply-staged")
+    _i_start = main.find("start_app || exit 1")
+    _i_stage = main.find("--stage --auto")
+    check("P. 启动前装暂存包 → 起应用 → 之后才后台下载",
+          -1 < _i_apply < _i_start < _i_stage,
+          f"apply={_i_apply} start={_i_start} stage={_i_stage}")
+    check("P. 三档超时各自独立（安装/下载/资源）",
+          'MP_APPLY_TIMEOUT="${MP_APPLY_TIMEOUT:-300}"' in main
+          and 'MP_UPDATE_TIMEOUT="${MP_UPDATE_TIMEOUT:-1800}"' in main
+          and 'MP_RESOURCES_TIMEOUT="${MP_RESOURCES_TIMEOUT:-300}"' in main)
+    check("P. 旧的 600s 下载超时已移除",
+          "MP_UPDATE_TIMEOUT:-600" not in main)
+    check("P. run_updater 首个参数为超时值（所有调用点都带上）",
+          main.count('run_updater "$MP_') >= 5
+          and "timeout \"$limit\" \"$APP_PYTHON\" \"$MP_UPDATER\"" in main)
 
     # N. 装包升级路径必须跳过启动前的联网更新检查：
     #    a) upgrade_callback 自己调 restart 时带 MP_SKIP_UPDATE=1；
@@ -357,9 +377,15 @@ def contract_checks() -> None:
     check("N. MP_SKIP_UPDATE=1 直接作用于 cmd/main 调用",
           'MP_SKIP_UPDATE=1 "${TRIM_APPDEST}/cmd/main" restart' in upgrade_cb)
     # N. 该开关必须真的被 cmd/main 认（否则只是个无意义的变量）。
-    check("N. cmd/main 尊重 MP_SKIP_UPDATE（两段联网检查都由 SKIP_STARTUP_UPDATE 判定）",
+    check("N. cmd/main 尊重 MP_SKIP_UPDATE（启动后的联网检查由 SKIP_STARTUP_UPDATE 判定）",
           '[ "${MP_SKIP_UPDATE:-}" = "1" ]' in main
-          and main.count('[ "${SKIP_STARTUP_UPDATE}" != "1" ]') >= 2)
+          and '[ "${SKIP_STARTUP_UPDATE}" != "1" ]' in main)
+    # N. 但"跳过联网检查"不等于"跳过后台下载的安装"：暂存包是本地文件，
+    #    装它不需要网络，也就不该受这个标记影响（否则刚装完的新版本会一直躺在
+    #    暂存区里，直到用户手动重启第二次）。
+    check("N. 跳过联网检查不影响安装暂存包（纯本地）",
+          'run_updater "$MP_APPLY_TIMEOUT" --apply-staged' in main
+          and 'run_updater "$MP_APPLY_TIMEOUT" --apply-staged || true' in main)
     # N. 安装/升级后的那次自动启动必须跳过联网检查：回调留一次性标记，start 取走。
     #    约定：装包（安装 / 升级）后应用中心会自动拉起应用，那一刻联网查新纯属白等，
     #    还会把启动脚本拖过超时（表现为永久"启用中"）；用户主动重启照常检查。

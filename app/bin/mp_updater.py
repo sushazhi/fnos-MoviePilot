@@ -14,7 +14,27 @@ MoviePilot fnOS 应用自更新器（重启即升级）
   解包出来的普通目录（没有 .git），NAS 上也不一定有 git/uv，所以这条路走不通。
   这里改为"下载 Release 压缩包 + 目录级替换"，只依赖标准库。
 
-流程（默认 / --auto / --force，同步主程序）：
+两条执行路径（启动不再等网络）：
+
+  --stage（cmd/main 启动后**在后台**跑）
+    1. 读本地版本与状态文件（冷却/失败计数）
+    2. 查 GitHub Release（四级降级，见 fetch_latest_release）
+    3. 有新版本 → 下载后端 zip + 前端 dist 到 CONFIG_DIR/update-staging/，
+       校验结构与版本号，顺带把新依赖预装好（耗时最长的一步放这里）
+    4. 全部齐了才写 manifest.json（最后一步，保证"有清单 = 整包可用"）
+    5. **不碰正在运行的代码**：应用照常用旧版本跑，等下次启动安装
+    退出码 12 表示"包已备好、待安装"
+
+  --apply-staged（cmd/main 启动**最前面**跑，阻塞但只做本地活）
+    1. 读 update-staging/manifest.json，校验包仍在位、版本仍新于当前
+    2. 备份 → 替换（app/config/database/scripts/skills/moviepilot + version.py 等）
+       → 回填资源包文件（资源仓库不在上游 zip 里，必须保留）
+    3. 前端 dist 替换
+    4. 自检（依赖 import + 语法编译），失败则整树回滚到备份
+    5. 更新状态文件、清 staging
+    全程无网络：实测 50MB 包的替换+自检是秒级到分钟级，而不是"等下载"的十分钟
+
+流程（默认 / --auto / --force，前台一站式：下载 + 安装）
   1. 读本地版本（mp/version.py 的 APP_VERSION）与状态文件（冷却/失败计数）
   2. 查 GitHub Release（release=仅正式版 / prerelease=含测试版）
      四级降级：API（只直连）→ 网页 latest → releases.atom → 分支 version.py
@@ -26,6 +46,7 @@ MoviePilot fnOS 应用自更新器（重启即升级）
   6. 前端 dist 替换
   7. 自检（依赖 import + 语法编译），失败则整树回滚到备份
   8. 更新状态文件
+  手动 `cmd/main update` 走这条（用户就在等，不需要拆两段）。
 
 流程（--resources，同步站点资源：认证扩展 + 站点索引）：
   1. 用后端解释器导入 app.application.site.sites，读出真实的本地资源版本
@@ -40,6 +61,7 @@ MoviePilot fnOS 应用自更新器（重启即升级）
   0  无需更新 / 已是最新 / 跳过
   10 主程序更新成功（需要修正运行时权限）
   11 站点资源更新成功（不动 site-packages，无需修权限）
+  12 新版本已下载到 staging，等下次启动时安装（--stage 专有）
   1  更新失败（已回滚，继续用当前版本启动）
   2  环境或用法错误
 
@@ -58,12 +80,17 @@ MoviePilot fnOS 应用自更新器（重启即升级）
   MP_UPDATE_INTERVAL  同时用作站点资源的检查间隔（各记各的时间戳）
   GITHUB_PROXY        加速前缀，用于 github.com 系 URL（app.env 里已配）
   GITHUB_PROXY_MIRRORS 额外加速前缀，逗号分隔（本更新器专用，见 Config.proxies）
+  MP_UPDATER_TIMEOUT  cmd/main 给自己这一档的超时秒数。更新器据此把自检预算
+                      （import 180s / 编译 600s）压进这个窗口，宁可自己回滚，
+                      也不被外层 kill 在"树已替换、状态未写"的中间态（见 _self_timeout）。
 
 注意：加速前缀只作用于 github.com 系 URL（归档下载、网页兜底版本发现）。
 api.github.com 一律直连，不走加速（镜像对它的支持参差不齐）。
 直连 → 加速是**顺序降级**：直连排第一（能通时最快也最安全），且有加速前缀可退时
-只给 DIRECT_ATTEMPT_TIMEOUT（8s）判死，避免黑洞式直连挂满完整超时白等 ——
-加速源清单本身参照 fnos-qbittorrent（见 _candidate_urls 与 DEFAULT_PROXIES）。
+只给 DIRECT_ATTEMPT_TIMEOUT（8s）判死，避免黑洞式直连挂满完整超时白等。
+"慢但在动"也算死：单连接连续 RATE_WINDOW（15s）吞吐低于 RATE_FLOOR（60KB/s）
+就换下一条 —— 直连传 release 资产被限到 7KB/s 正是"重启要等好几分钟"的元凶，
+它永远不会触发"收不到字节"的超时（见 SlowChannel）。
 超过探测阈值的包走**读超时压缩 + 分段并行 + 流式解包**三条提速路径，
 判据与实测依据见 DOWNLOAD_TUNING 一节与 download_file / fetch_zip 的说明。
 """
@@ -91,6 +118,11 @@ try:  # Python 3.11+，自带运行时是 3.14，必定可用
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - 理论分支
     tomllib = None
+
+try:  # 后台下载 / 启动安装之间的互斥（Linux 上一定有；Windows 上跑测试时降级）
+    import fcntl
+except ModuleNotFoundError:  # pragma: no cover - 仅开发机
+    fcntl = None
 
 
 # ---------------------------------------------------------------------------
@@ -121,29 +153,28 @@ RAW_REFS = ("v3", "main", "master")
 
 # 加速前缀（顺序即尝试顺序），只作用于 github.com 系 URL。
 #
-# 清单与顺序**参照同作者的 fnos-qbittorrent**（app/bin/gateway-proxy.py 的
-# UPDATE_MIRRORS），四项逐字对齐 —— 那份文件是在真机上长期跑过的配置，不是这里
-# 临时选出来的：
-#   gh-proxy.com       多轮 0.95~6.4 MB/s，最稳
-#   v4.gh-proxy.org    与 gh-proxy.com 同一后端（x-github-request-id / etag /
-#                      x-cache-hits 完全一致），只能作节点切换，不是灾备
-#   ghfast.top         独立运营，抖动极大（1.8 MB/s ~ 100s 超时）
-#   ghproxy.imciel.com 独立运营，0.5~0.9 MB/s
+# 清单与顺序最初**参照同作者的 fnos-qbittorrent**（app/bin/gateway-proxy.py 的
+# UPDATE_MIRRORS），但清单要按实测收敛 —— 镜像会死，留着死的就是每轮白等一个
+# 探测周期。2026-12-15 本机复核（家宽，40.2MB 真实前端包）：
+#   gh-proxy.com       0.11~0.13 MB/s  可用，慢
+#   v4.gh-proxy.org    0.18 MB/s       可用（与 gh-proxy.com 同一后端，节点切换）
+#   ghfast.top         20s 内 TCP 都建不起来（HTTP 000）
+#   ghproxy.imciel.com 20s 内 TCP 都建不起来（HTTP 000）
+# 后两条已从内置列表移除，同时进 DEAD_PROXIES 黑名单：老 app.env 里写死的
+# GITHUB_PROXY_MIRRORS 会把它们再喂回来（见 Config.proxies），只有代码级拉黑
+# 才能让已安装的用户立刻受益，而不是等谁去改配置文件。
 #
-# 本机复核（2026-10，39.8MB 真实前端包）：gh-proxy.com 完整拉完 64.8s，
+# 更早的历史（2026-10，39.8MB 包）：gh-proxy.com 完整拉完 64.8s，
 # v4.gh-proxy.org 174s 读超时（差 70KB），gh.dpik.top 258s 只收到 0.38MB
-# —— 旧列表里的 gh.dpik.top 长连接掉速到 0，已按参照文件移除。
-# ghfast.top 对本仓库曾返回 403（jxxghp/* 黑名单），但镜像侧策略会变，参照文件
-# 把它保留在第三位作为独立运营的备用节点；真挂了也只是白等一次 PROBE_TIMEOUT
-# 量级的时间，随后自动降级。
-#
-# 注意 v4.gh-proxy.org 只有带 v4. 前缀的子域可用，裸 gh-proxy.org 基本不通。
+# —— gh.dpik.top 长连接掉速到 0，是最早被移除的一条。
 DEFAULT_PROXIES = (
     "https://gh-proxy.com/",
     "https://v4.gh-proxy.org/",
-    "https://ghfast.top/",
-    "https://ghproxy.imciel.com/",
 )
+# 已被判定不可用的前缀（子串匹配主机名）：无论来自内置列表还是 app.env 里
+# 用户自己写的 GITHUB_PROXY / GITHUB_PROXY_MIRRORS，一律不进候选。这条黑名单是
+# "配置可以换镜像、但不能把死镜像救活"的兜底；删某一条之前请先重新实测。
+DEAD_PROXIES = ("ghfast.top", "ghproxy.imciel.com", "gh.dpik.top")
 
 # 传给 http_json 表示"不加任何加速前缀，只直连"。api.github.com 必须走这个：
 # 镜像对 api 域名的支持参差不齐，不支持时不会快速失败，而是一直挂到 SSL 握手
@@ -165,6 +196,24 @@ API_TIMEOUT = 15
 #
 # DIRECT_ONLY（api.github.com）没有可退通道，绝不缩短（见 _candidate_urls）。
 DIRECT_ATTEMPT_TIMEOUT = 8
+
+# 速率下限：**"能连但极慢"也判定这条通道不可用**。
+#
+# 只靠 STALL_TIMEOUT（多久收不到新字节）挡不住最坏情况：受限网络里直连 release
+# 资产常常是"有字节、但只有几 KB/s"，socket 永不超时，于是一路磨到调用方的整体
+# 超时被杀 —— 现象就是"重启检查更新卡满十分钟，最后还是旧版本"。
+# 实测（2026-12-15，本机，同一时段）：
+#   objects.githubusercontent.com 直连   7.8 KB/s / 1.1 KB/s   ← 案例
+#   ghproxy.imciel.com                   27 KB/s               ← 案例
+#   gh-proxy.com / v4.gh-proxy.org       110~185 KB/s          ← 可用
+# 下限取 60 KB/s：既能判死 KB 级的"黑洞式慢"，又不会误杀仍在用的镜像
+# （最慢的可用镜像也有 110 KB/s，接近下限两倍）。
+#
+# 判法：每 RATE_WINDOW 秒结一次账，这窗口里收到的字节 < RATE_FLOOR*窗口 就换
+# 下一条通道。只在"下一次 read 之前"判，EOF 先到就直接收尾 —— 最后那几百 KB
+# 不会被误判成慢通道。
+RATE_FLOOR = 60 * 1024     # 60 KB/s
+RATE_WINDOW = 15           # 观察窗口（秒）
 
 # ---------------------------------------------------------------------------
 # 下载提速参数（DOWNLOAD_TUNING）
@@ -278,9 +327,21 @@ EXIT_UPDATED = 10
 # 站点资源已更新。与 10 分开是因为后续动作不同：资源替换不动 site-packages，
 # 不需要 cmd/main 再去修运行时权限。
 EXIT_RESOURCE_UPDATED = 11
+# 新版本已下载完毕、清单已写好，等下次启动安装（--stage 专有）。
+# 与 10 分开：这一刻**没有**任何文件被替换，cmd/main 既不需要修权限，也不需要
+# 重启应用 —— 它的意思只是"后台这趟活干完了"。
+EXIT_STAGED = 12
 
 MAX_FAILURES = 2          # 同一版本连续失败次数上限，超过就跳过（避免每次重启都重下一遍坏包）
 KEEP_BACKUPS = 2          # 保留的备份代数
+# 后台下载的暂存目录名（相对 CONFIG_DIR）。目录里每个版本一个子目录：
+#   update-staging/<tag>/src        后端源码树（已解压、已校验 version.py）
+#   update-staging/<tag>/fe         前端 dist（可缺省：前端版本没变时不下）
+#   update-staging/manifest.json    清单（**最后写**：有清单就代表整包可用）
+# 单独一个 build/ 做"下载中"的临时区，成功才 rename 成 <tag>/，所以启动路径
+# 永远不会看到半个包。
+STAGING_DIRNAME = "update-staging"
+STAGING_MANIFEST = "manifest.json"
 # 资源版本探测失败时，最多回显多少行子进程输出（traceback 通常在最后几行）。
 PROBE_OUTPUT_LINES = 20
 
@@ -378,6 +439,10 @@ class Config:
         # 兄弟目录**，不是 backup_root 的子目录。
         self.resource_backup_root = (self.mp_src.parent / ".mp-res-backup"
                                      if self.mp_src else Path())
+        # 后台下载的暂存区：放 CONFIG_DIR（一定归应用用户所有、重启不会被清），
+        # **不放 TRIM_PKGTMP** —— 那个目录在 /vol{n}/@apptemp 下，可能不存在、
+        # 也可能被系统清理，而这里的包要跨重启活到"下一次启动安装"那一刻。
+        self.staging_dir = self.config_dir / STAGING_DIRNAME if self.config_dir else Path()
 
     def get(self, key: str, default: str = "") -> str:
         """环境变量优先，其次 app.env。"""
@@ -412,6 +477,11 @@ class Config:
         GITHUB_PROXY 是**单值**且上游 MoviePilot 自己也在用（资源包下载），不能改成
         列表；GITHUB_PROXY_MIRRORS 是本更新器专用的多值扩展（逗号分隔），
         内置镜像失效时可以不动代码就换一批。
+
+        最后过一遍 DEAD_PROXIES 黑名单：**配置写死的死镜像也不进候选**。
+        老安装的 app.env 里那行 GITHUB_PROXY_MIRRORS 还带着 ghfast.top /
+        ghproxy.imciel.com，不在这里拦掉的话，每次重启仍会先白等它们两个
+        超时（实测各 20s 建不起 TCP），用户在界面上完全看不出原因。
         """
         out = []
         raw = [self.get("GITHUB_PROXY", "")] + self.get("GITHUB_PROXY_MIRRORS", "").split(",")
@@ -426,7 +496,7 @@ class Config:
         for p in DEFAULT_PROXIES:
             if p not in out:
                 out.append(p)
-        return tuple(out)
+        return tuple(p for p in out if not _is_dead_proxy(p))
 
 
 # ---------------------------------------------------------------------------
@@ -502,11 +572,90 @@ def save_state(cfg: Config, state: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 暂存区（后台下载 → 下次启动安装）
+# ---------------------------------------------------------------------------
+# 为什么要分两段：整轮自更新里**只有下载是慢的**（实测 50MB 包在可用镜像上
+# 要 4~6 分钟，直连则根本下不动）。把它放在启动路径上，就是"每次重启都要等
+# 十分钟"，而这十分钟里应用是停着的。拆开之后：
+#   * 后台那段：应用已经在跑，用户该干什么干什么，慢点无所谓；
+#   * 启动那段：只做本地替换 + 自检，秒级到分钟级，且完全不依赖网络。
+# 代价是"新版本晚一次重启生效"—— 这个代价换来的可用性远超它。
+def _staging_lock(cfg: Config):
+    """拿 staging 的互斥锁（阻塞）。后台下载与启动安装不会同时动 staging。
+
+    fcntl 在 Linux 上一定可用；开发机（Windows）没有时退化为不加锁 ——
+    单进程跑测试不需要它。
+    """
+    path = cfg.config_dir / "update-staging.lock" if cfg.config_dir else None
+    if not path:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fp = open(path, "a+", encoding="utf-8")
+    if fcntl is not None:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+    return fp
+
+
+def _release_lock(fp) -> None:
+    if fp is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    finally:
+        try:
+            fp.close()
+        except OSError:
+            pass
+
+
+def staging_manifest(cfg: Config) -> dict | None:
+    """读清单。**读不到 / 字段不全一律当"没有待安装的包"**。
+
+    这是启动路径（--apply-staged）唯一的入口判据，绝不能因为一个 truncate 过的
+    JSON 就把半成品当成安装包去替换正在用的代码。
+    """
+    if not cfg.staging_dir:
+        return None
+    path = cfg.staging_dir / STAGING_MANIFEST
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not data.get("version") or not data.get("root"):
+        return None
+    return data
+
+
+def write_staging_manifest(cfg: Config, data: dict) -> None:
+    """原子写清单：先写 .tmp 再 replace，读的一方永远看不到半个 JSON。"""
+    root = cfg.staging_dir
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = root / (STAGING_MANIFEST + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(root / STAGING_MANIFEST)
+
+
+def clear_staging(cfg: Config) -> None:
+    """删掉整个暂存区（含清单）。调用方负责先拿锁。"""
+    if cfg.staging_dir:
+        shutil.rmtree(cfg.staging_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # 网络（github.com 系 URL：直连 -> 加速；api.github.com：只直连）
 # ---------------------------------------------------------------------------
 def _mirror_host(mirror: str) -> str:
     """`https://gh.dpik.top/` → `gh.dpik.top`（日志与 pip --trusted-host 共用）。"""
     return mirror.split("//", 1)[-1].split("/", 1)[0]
+
+
+def _is_dead_proxy(prefix: str) -> bool:
+    """这条加速前缀是否已在 DEAD_PROXIES 黑名单里（按主机名子串匹配）。"""
+    host = _mirror_host(prefix)
+    return any(dead in host for dead in DEAD_PROXIES)
 
 
 def _candidate_urls(url: str, proxies: tuple, timeout: int) -> list:
@@ -649,6 +798,46 @@ def _get(url: str, timeout: int, extra: dict | None = None):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+class SlowChannel(UpdateError):
+    """通道连得上、也有字节在来，但速率低于 RATE_FLOOR。
+
+    单独一类是因为它的**处置**与"报错"不同：链路没坏（换个通道就能好），所以
+    日志要写清实测速率，调用方按普通通道失败降级即可，不该记成"更新失败"。
+    """
+
+
+def _guarded_copy(resp, sink, label: str = "", floor: int = RATE_FLOOR,
+                  window: int = RATE_WINDOW, chunk_size: int = 1 << 20) -> int:
+    """把 resp 正文逐块交给 sink，同时按"速率下限"判这条通道还值不值得等。
+
+    sink 接受一个 bytes 块（写文件 / 切分卷 / 计数都由它自己管），返回值忽略。
+    返回累计字节数；判死时抛 SlowChannel。
+
+    为什么不复用 shutil.copyfileobj：它只认"读完了没有"，无法在中途结账 ——
+    而这里要判的正是"一直在读、但读得太慢"。窗口只在**开始下一块之前**结算，
+    所以"刚好读完"的收尾不会被误杀（EOF 先返回，循环直接结束）。
+    """
+    got = 0
+    win_start = time.monotonic()
+    win_bytes = 0
+    while True:
+        chunk = resp.read(chunk_size)
+        if not chunk:
+            return got
+        sink(chunk)
+        got += len(chunk)
+        win_bytes += len(chunk)
+        now = time.monotonic()
+        elapsed = now - win_start
+        if elapsed < window:
+            continue
+        if win_bytes < floor * elapsed:
+            raise SlowChannel(
+                f"{label or '通道'}速率过低（{win_bytes / elapsed / 1024:.0f} KB/s "
+                f"< {floor / 1024:.0f} KB/s，已持续 {elapsed:.0f}s），换下一条")
+        win_start, win_bytes = now, 0
+
+
 def _parallel_download(url: str, dest: Path, total: int, label: str,
                        timeout: int = 60) -> bool:
     """把同一 URL 按 Range 切成若干段并发取，全部成功才落盘。
@@ -783,17 +972,18 @@ def download_file(url: str, dest: Path, proxies: tuple, timeout: int = 60) -> bo
                 total = int(resp.headers.get("Content-Length") or 0)
                 done = 0
                 mark = 0
+
+                def sink(chunk):
+                    nonlocal done, mark
+                    f.write(chunk)
+                    done += len(chunk)
+                    if done - mark >= 8 * 1024 * 1024:
+                        suffix = f"/{total / 1048576:.1f}" if total else ""
+                        log(f"  已下载 {done / 1048576:.1f}{suffix} MB")
+                        mark = done
+
                 with open(tmp, "wb") as f:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        done += len(chunk)
-                        if done - mark >= 8 * 1024 * 1024:
-                            suffix = f"/{total / 1048576:.1f}" if total else ""
-                            log(f"  已下载 {done / 1048576:.1f}{suffix} MB")
-                            mark = done
+                    _guarded_copy(resp, sink, label)
             finally:
                 # 见 _fetch_range：响应要显式关，否则 Windows 上临时文件删不掉。
                 try:
@@ -1317,11 +1507,17 @@ def fetch_zip(url: str, dest_dir: Path, proxies: tuple, timeout: int = 60) -> Pa
     那条通道再做一次并行下载（`_parallel_download` 直接落 package.zip，再交给
     `_extract_zips`）。实测同一份 9.5MB 包，单连接 0.4MB/s 的镜像 4 路并发
     13.7s 完成，而单连接要 23s 以上且经常读超时。
+
+    例外：顺序下载是被 `SlowChannel` 判死的（速率低于 RATE_FLOOR）时**不再**
+    走分段。分段解决的是"单连接被限速"，而整条通道只有几十 KB/s 时多点并发也
+    快不了（镜像按连接数做总量限流），多花的只是握手与拼接开销。这时候直接换
+    下一条通道才是有意义的动作。
     """
     for u, t, label in _candidate_urls(url, proxies, timeout):
         shutil.rmtree(dest_dir, ignore_errors=True)
         dest_dir.mkdir(parents=True, exist_ok=True)
         total, mode = _probe_range(u, t)
+        slow = False
         try:
             t0 = time.monotonic()
             got = _stream_zip(u, dest_dir, _read_timeout(t), label)
@@ -1332,12 +1528,16 @@ def fetch_zip(url: str, dest_dir: Path, proxies: tuple, timeout: int = 60) -> Pa
             log(f"  下载完成 {got / 1048576:.1f} MB（{label}，{spent:.1f}s，"
                 f"{rate:.2f} MB/s）")
             return _extract_zips(dest_dir)
+        except SlowChannel as e:
+            slow = True
+            log(f"  通道过慢 [{label}] {u}: {e}")
         except Exception as e:  # noqa: BLE001
             log(f"  下载失败 [{label}] {u}: {e}")
         # 顺序下载没成：若这条通道支持 Range，再给它一次机会 —— 但改成
         # 多路分段并发。分段能绕开"单连接被镜像限速"，而换通道解决不了这种
         # 限速（每个镜像的单连接速率互不相干，且都在 0.1~2MB/s 之间）。
-        if mode == "range" and SEGMENT_MIN_SIZE <= total < SEGMENT_MAX_SIZE:
+        # 被判"过慢"的通道除外（见 docstring 末尾）。
+        if not slow and mode == "range" and SEGMENT_MIN_SIZE <= total < SEGMENT_MAX_SIZE:
             shutil.rmtree(dest_dir, ignore_errors=True)
             dest_dir.mkdir(parents=True, exist_ok=True)
             try:
@@ -1381,6 +1581,9 @@ def _stream_zip(u: str, dest_dir: Path, read_timeout: int, label: str) -> int:
 
     分卷（而不是一个大文件）的理由见 fetch_zip：解压前一次顺序 copy 即可拼回
     完整包，而磁盘上一旦中断也不会留下"看着像完整包"的东西。
+    正文读取走 `_guarded_copy`：卡住 15s（STALL_TIMEOUT，靠 socket 超时）或
+    **一直很慢**（RATE_FLOOR）都会判死这条通道，换下一条 —— 后者正是"直连能连
+    但只有几 KB/s"的唯一解法。
     """
     got = 0
     idx = 0
@@ -1390,18 +1593,18 @@ def _stream_zip(u: str, dest_dir: Path, read_timeout: int, label: str) -> int:
     f = None
     try:
         f = open(slot, "wb")
+
+        def sink(chunk):
+            nonlocal f, idx, slot
+            f.write(chunk)
+            if f.tell() >= 8 * 1024 * 1024:
+                f.close()
+                idx += 1
+                slot = dest_dir / f"package.zip.{idx:04d}"
+                f = open(slot, "wb")
+
         try:
-            while True:
-                chunk = resp.read(1 << 20)
-                if not chunk:
-                    break
-                f.write(chunk)
-                got += len(chunk)
-                if f.tell() >= 8 * 1024 * 1024:
-                    f.close()
-                    idx += 1
-                    slot = dest_dir / f"package.zip.{idx:04d}"
-                    f = open(slot, "wb")
+            got = _guarded_copy(resp, sink, label)
         finally:
             f.close()
     except BaseException:
@@ -2191,15 +2394,40 @@ def consume_upstream_manifest(prepared: dict) -> None:
 # ---------------------------------------------------------------------------
 # 自检
 # ---------------------------------------------------------------------------
+# 进程启动时刻：用来把内部各步的超时压进外层 `timeout` 给的窗口（见 _self_timeout）
+START_TS = time.time()
+
+
+def _self_timeout(default: int, reserve: int = 45) -> int:
+    """把子步骤超时压进外层 cmd/main 给的窗口里（env `MP_UPDATER_TIMEOUT`）。
+
+    外层是 `timeout 300 python mp_updater.py --apply-staged`。自检内部原本可以
+    自己跑 180s(import) + 600s(编译)，比外层窗口还长 —— 真到那一步就会被外层
+    kill 在"树已经换了、状态文件还没写"的中间态，那是最难受的一种失败。
+    宁可自己提前认输（照常回滚 + 写状态），让外层永远来得及收尾。
+    返回秒数，最小 15。
+    """
+    try:
+        limit = int(os.environ.get("MP_UPDATER_TIMEOUT") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        return default
+    left = limit - (time.time() - START_TS) - reserve
+    return max(15, int(min(default, left)))
+
+
 def smoke_test(cfg: Config) -> None:
     """更新后自检：关键依赖 import + 源码语法编译。
 
     只验"能不能跑起来"的最低面：真正的业务正确性由启动后的日志体现。
     编译失败视为致命（语法错误必然起不来），但编译超时不判失败（慢设备常见）。
+    两处超时都按 `_self_timeout` 收敛，不能超过外层给的窗口。
     """
     code = "import fastapi, uvicorn, sqlalchemy, pydantic, orjson; print('SMOKE_OK')"
     try:
-        r = subprocess.run([cfg.python, "-c", code], capture_output=True, text=True, timeout=180)
+        r = subprocess.run([cfg.python, "-c", code], capture_output=True, text=True,
+                           timeout=_self_timeout(180))
     except subprocess.TimeoutExpired:
         raise UpdateError("依赖自检超时") from None
     if r.returncode != 0 or "SMOKE_OK" not in (r.stdout or ""):
@@ -2207,7 +2435,7 @@ def smoke_test(cfg: Config) -> None:
 
     try:
         r = subprocess.run([cfg.python, "-m", "compileall", "-q", str(cfg.mp_src / "app")],
-                           capture_output=True, text=True, timeout=600)
+                           capture_output=True, text=True, timeout=_self_timeout(600))
     except subprocess.TimeoutExpired:
         log("警告: 源码编译检查超时，跳过（不视为失败）")
         return
@@ -2218,23 +2446,372 @@ def smoke_test(cfg: Config) -> None:
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+def _auto_gate(cfg: Config, state: dict, args) -> bool:
+    """开关与冷却判定：True 表示这一轮该真的干活。
+
+    --force 跳过全部判定（手动 update / update-check 用）。抽出来是因为
+    --stage 与默认流程必须**共用同一套**开关语义：两处各写一份，早晚出现
+    "手动更新受冷却限制 / 后台又不受"这种自相矛盾。
+    """
+    if getattr(args, "force", False):
+        return True
+    if not cfg.get_bool("MP_AUTO_UPDATE", True):
+        log("自动更新已关闭（MP_AUTO_UPDATE=0），跳过")
+        return False
+    if cfg.channel == "off":
+        log("更新通道为 off，跳过")
+        return False
+    last = float(state.get("checked_at") or 0)
+    interval = max(cfg.get_int("MP_UPDATE_INTERVAL", 21600), 0)
+    now = time.time()
+    if last and now - last < interval:
+        log(f"距上次检查仅 {int(now - last)}s（间隔 {interval}s），跳过")
+        return False
+    return True
+
+
+def _validate_backend(src_root: Path, tag: str) -> str:
+    """校验一棵本地后端源码树，返回其中的版本号。
+
+    下载侧（--stage）与安装侧（--apply-staged / 手动 update）共用同一套判据：
+    两侧若各有一套，就会出现"stage 放行、apply 才发现结构不对"的窗口，而那时
+    已经动过文件了。宁可两边都多跑一次几十毫秒。
+    """
+    if not (src_root / "app").is_dir() or not (src_root / "version.py").is_file():
+        raise UpdateError("后端包结构异常（缺少 app/ 或 version.py）")
+    version = read_py_value(src_root / "version.py", "APP_VERSION")
+    if not version or version_key(version) != version_key(tag):
+        raise UpdateError(f"后端包版本与 tag 不一致（{version} != {tag}）")
+    return version
+
+
+def _validate_frontend(fe_root: Path) -> None:
+    """前端包必须真的有 index.html（上游 dist.zip 的顶层可能是 dist/ 也可能平铺）。"""
+    if not (fe_root / "index.html").is_file() and not (fe_root / "dist" / "index.html").is_file():
+        raise UpdateError("前端包结构异常（缺少 index.html）")
+
+
+def _install(cfg: Config, state: dict, src_root: Path, fe_staged: Path | None,
+             tag: str, current: str, current_fe: str,
+             deps_ready: bool = False, prepared: dict | None = None) -> int:
+    """把本地已有的源码树装上：依赖 → 备份替换 → 自检（失败整树回滚）。
+
+    src_root / fe_staged 必须是**本地目录**（后台下载的产物，或刚下载解压好的），
+    本函数全程不联网 —— 所以它既能跑在启动路径上（--apply-staged），也能跑在
+    手动 update 的尾巴上（那时下载和安装是一趟）。
+
+    deps_ready=True 表示依赖已由后台下载阶段预装好：通常只复核、不跑 pip。
+    启动路径上跑 pip 会把"秒级安装"拖成"几分钟装依赖"，而这段时间应用是停着的
+    —— 与"重启不再等网络"的初衷正好相反；真有零星残留（后台那轮没装到的）也只
+    补装这一次，且发生在替换之前，失败即放弃本次安装、用旧版本启动。
+    """
+    new_version = _validate_backend(src_root, tag)
+    new_fe = read_py_value(src_root / "version.py", "FRONTEND_VERSION")
+    fix_permissions(src_root)
+
+    backup_dir = cfg.backup_root / time.strftime("%Y%m%d-%H%M%S")
+    moves = []
+    try:
+        # 1) 依赖（放在替换之前：装依赖失败就不用动代码）
+        base_pins = packaged_pins(cfg)
+        pins, missing = plan_dependencies(cfg, src_root, base_pins)
+        if pins:
+            log(f"==> 依赖差异: {len(pins)} 个（新增 {len(missing)}: "
+                f"{', '.join(missing[:8]) if missing else '无'}）")
+        if not cfg.get_bool("MP_UPDATE_DEPS", True):
+            if missing:
+                raise UpdateError(
+                    "新版本需要新增依赖 " + ", ".join(missing[:8]) +
+                    "，但 MP_UPDATE_DEPS=0；请开启依赖同步或重新安装应用")
+            if pins:
+                log("警告: MP_UPDATE_DEPS=0，跳过依赖同步（可能缺少模块）")
+        elif deps_ready:
+            if missing:
+                # 后台装过却还缺：少数情况（pip 装完但包名/版本解析不同、用户手工
+                # 删过包）。这里补装一次，而不是直接放弃 —— 放弃等于永久卡在旧版本，
+                # 而用户只会看到"有新版本但一直不装"。补装在替换之前，失败仍可回滚。
+                log(f"==> 依赖复核仍缺 {len(missing)} 个（{', '.join(missing[:8])}），补装")
+                if not pins or not install_dependencies(cfg, pins):
+                    raise UpdateError("依赖同步失败（详见日志），已保持当前版本")
+            else:
+                log("==> 依赖已由后台预装，跳过 pip")
+        elif pins and not install_dependencies(cfg, pins):
+            raise UpdateError("依赖同步失败（详见日志），已保持当前版本")
+
+        # 2) 替换（备份 -> 移动 -> 回填资源）
+        log(f"==> 应用更新 {current} -> {new_version}")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        moves = stage_replace(src_root, cfg.mp_src, backup_dir)
+        if not moves:
+            raise UpdateError("没有任何内容被替换，疑似包结构异常")
+        restore_helper_resources(backup_dir, cfg.mp_src)
+        if prepared and prepared.get("resources"):
+            apply_resource_files(cfg, prepared["resources"])
+        # 资源回填失败等于"更新成功但起不来"，必须在回滚窗口内拦住。
+        # 只验文件存在性（不 import sites —— 它是 Cython 扩展，导入需要完整
+        # 依赖环境，而这里只想挡住"资源根本没搬过来"这一类问题）。
+        verify_site_resources(cfg.mp_src)
+        if fe_staged is not None:
+            replace_frontend(fe_staged, cfg.frontend_dir, backup_dir)
+            current_fe = new_fe
+        # 刷新随包分发的锁定清单：它不在上游 zip 里（构建时由 uv 生成），
+        # 更新后需按新 uv.lock 重写，否则下次更新时"候选依赖范围"会一直停留在
+        # 打包时的旧集合，新增依赖可能被误判为"其他平台专有"而跳过。
+        refresh_lock_file(cfg, src_root, base_pins)
+
+        # 3) 自检，失败即回滚
+        smoke_test(cfg)
+    except Exception as e:  # noqa: BLE001 - 任何异常都要回滚，绝不留半新半旧
+        log(f"错误: 更新失败: {e}")
+        try:
+            rollback(moves, backup_dir, cfg.frontend_dir)
+        except Exception as re_:  # noqa: BLE001
+            log(f"错误: 回滚失败（请手动检查 {backup_dir}）: {re_}")
+        failures = state.get("failures") or {}
+        failures[str(tag)] = int(failures.get(str(tag), 0)) + 1
+        state.update({"failures": failures, "last_error": str(e), "checked_at": time.time()})
+        save_state(cfg, state)
+        return EXIT_FAILED
+
+    consume_upstream_manifest(prepared)
+    state.update({
+        "backend_version": new_version,
+        "frontend_version": current_fe,
+        "updated_at": time.time(),
+        "last_error": None,
+        "failures": {},
+    })
+    save_state(cfg, state)
+    prune_backups(cfg.backup_root)
+    log(f"==> 更新完成: {current} -> {new_version}")
+    log(f"    备份保留在 {backup_dir}（可用 --rollback 回退）")
+    return EXIT_UPDATED
+
+
+def do_stage(cfg: Config, args) -> int:
+    """后台下载：查版本 → 下后端/前端 → 预装依赖 → 写 staging 清单。
+
+    **不替换任何正在运行的代码**，也不重启应用。应用照常用当前版本跑，包在
+    CONFIG_DIR/update-staging/ 里等下一次启动（--apply-staged）。
+
+    为什么把下载整个搬走：整轮自更新里只有下载是慢的（实测 50MB 包在可用镜像上
+    4~6 分钟，直连根本下不动）。它挂在启动路径上时，这段时间应用是停着的；
+    搬到后台后，同一份包在应用运行中慢慢下完，重启只剩"本地替换 + 自检"。
+    """
+    state = load_state(cfg)
+    if not _auto_gate(cfg, state, args):
+        return EXIT_OK
+    if not cfg.staging_dir:
+        log("错误: 未设置 CONFIG_DIR，无法准备暂存目录")
+        return EXIT_USAGE
+
+    current = read_py_value(cfg.mp_src / "version.py", "APP_VERSION")
+    if not current:
+        log(f"错误: 无法从 {cfg.mp_src / 'version.py'} 读取 APP_VERSION")
+        return EXIT_FAILED
+    current_fe = state.get("frontend_version") or \
+        read_py_value(cfg.mp_src / "version.py", "FRONTEND_VERSION")
+    log(f"当前版本: {current}（前端 {current_fe or '未知'}）")
+
+    lock = _staging_lock(cfg)
+    try:
+        tag, meta = fetch_latest_release(cfg)
+        state["checked_at"] = time.time()
+        if not tag:
+            state["last_error"] = "无法获取上游最新版本（API 与网页通道均不可达，或通道内无匹配版本）"
+            interval = max(cfg.get_int("MP_UPDATE_INTERVAL", 21600), 0)
+            state["checked_at"] = time.time() - max(interval - RETRY_AFTER_FAILURE, 0)
+            save_state(cfg, state)
+            log("错误: " + state["last_error"])
+            log("      提示: 内置镜像不可用时，可在 app.env 里用 GITHUB_PROXY_MIRRORS="
+                "https://镜像A/,https://镜像B/ 追加可用加速前缀（逗号分隔）")
+            return EXIT_FAILED
+
+        log(f"上游最新: {tag}（{(meta or {}).get('name') or ''}）")
+        if version_key(tag) <= version_key(current):
+            clear_staging(cfg)
+            state.update({"backend_version": current, "last_error": None})
+            state.pop("staged", None)
+            save_state(cfg, state)
+            log("已是最新版本，无需下载")
+            return EXIT_OK
+
+        failures = state.get("failures") or {}
+        if int(failures.get(tag, 0)) >= MAX_FAILURES:
+            log(f"{tag} 已连续失败 {failures.get(tag)} 次，本次跳过（删除状态文件可重试）")
+            return EXIT_OK
+
+        ensure_writable(cfg.tmp_dir)
+        build = cfg.staging_dir / "build"
+        shutil.rmtree(build, ignore_errors=True)
+        build.mkdir(parents=True, exist_ok=True)
+        try:
+            log(f"==> 下载后端源码 {tag} ...")
+            src_root = _retry_zip(BACKEND_ZIP.format(repo=BACKEND_REPO, tag=tag),
+                                  build / "src", cfg.proxies, "后端源码")
+            _validate_backend(src_root, tag)
+            fix_permissions(src_root)
+            new_fe = read_py_value(src_root / "version.py", "FRONTEND_VERSION")
+
+            fe_dir = None
+            if new_fe and new_fe != current_fe:
+                log(f"==> 下载前端 {new_fe} ...")
+                fe_dir = _retry_zip(FRONTEND_ZIP.format(repo=FRONTEND_REPO, tag=new_fe),
+                                    build / "fe", cfg.proxies, "前端")
+                _validate_frontend(fe_dir)
+                fix_permissions(fe_dir)
+            elif new_fe:
+                log(f"==> 前端版本未变化（{new_fe}），跳过下载")
+
+            # 依赖也在后台装：pip 是整个流程里最耗时的一段（首次几百个包），
+            # 更不能放在启动路径上。
+            base_pins = packaged_pins(cfg)
+            pins, missing = plan_dependencies(cfg, src_root, base_pins)
+            if pins:
+                log(f"==> 依赖差异: {len(pins)} 个（新增 {len(missing)}: "
+                    f"{', '.join(missing[:8]) if missing else '无'}）")
+            if not cfg.get_bool("MP_UPDATE_DEPS", True):
+                if missing:
+                    raise UpdateError(
+                        "新版本需要新增依赖 " + ", ".join(missing[:8]) +
+                        "，但 MP_UPDATE_DEPS=0；请开启依赖同步或重新安装应用")
+                if pins:
+                    log("警告: MP_UPDATE_DEPS=0，跳过依赖同步（可能缺少模块）")
+            elif pins and not install_dependencies(cfg, pins):
+                raise UpdateError("依赖同步失败（详见日志）")
+
+            # 原子发布：build/ 整体改名成 <tag>/，清单最后写。
+            # 顺序反过来就是"清单先出现、包还没齐"，启动路径会读到半个包。
+            # 目录在清单里记**相对路径**（extract_zip 返回的是解压后的顶层目录，
+            # 通常比 build/ 深一层），安装侧照这个路径拼，不猜结构。
+            ready = cfg.staging_dir / tag
+            src_rel = src_root.relative_to(build).as_posix()
+            fe_rel = fe_dir.relative_to(build).as_posix() if fe_dir else None
+            shutil.rmtree(ready, ignore_errors=True)
+            build.replace(ready)
+            write_staging_manifest(cfg, {
+                "version": tag,
+                "frontend_version": new_fe or current_fe or "",
+                "root": tag,
+                "backend": src_rel,
+                "frontend": fe_rel,
+                "deps_ready": True,
+                "created_at": time.time(),
+                "source": (meta or {}).get("name") or "",
+            })
+            state.update({"last_error": None, "staged": tag, "staged_at": time.time()})
+            save_state(cfg, state)
+            # 新包发布完成后，才清掉旧版本留下的目录：中途失败时旧包还得留着
+            # 给下次启动装（不然一次失败的下载会把上一个大版本也一起吃掉）。
+            for old in cfg.staging_dir.iterdir():
+                if old.is_dir() and old.name not in (tag, "build"):
+                    shutil.rmtree(old, ignore_errors=True)
+            log(f"==> 新版本 {tag} 已下载完成，将在下次启动时安装"
+                f"（前端 {'已下载' if fe_dir else '无需更新'}）")
+            return EXIT_STAGED
+        except Exception as e:  # noqa: BLE001 - 后台失败不影响正在运行的版本
+            log(f"错误: 后台下载失败: {e}")
+            shutil.rmtree(build, ignore_errors=True)
+            failures = state.get("failures") or {}
+            failures[str(tag)] = int(failures.get(str(tag), 0)) + 1
+            state.update({"failures": failures, "last_error": str(e)})
+            save_state(cfg, state)
+            return EXIT_FAILED
+    finally:
+        _release_lock(lock)
+
+
+def do_apply_staged(cfg: Config, args) -> int:
+    """启动路径：把上次后台下好的包装上。**不联网**，只做本地活。
+
+    cmd/main 在 start_app 之前调它，所以它必须"要么装完、要么原样不动"：
+    _install 的失败路径已经把整树回滚过，这里只需要清暂存区、把错误写进状态。
+    """
+    data = staging_manifest(cfg)
+    if not data:
+        log("没有待安装的更新包，跳过")
+        return EXIT_OK
+
+    if not getattr(args, "force", False) and not cfg.get_bool("MP_AUTO_UPDATE", True):
+        log("自动更新已关闭（MP_AUTO_UPDATE=0），丢弃待安装包")
+        lock = _staging_lock(cfg)
+        try:
+            clear_staging(cfg)
+        finally:
+            _release_lock(lock)
+        return EXIT_OK
+
+    state = load_state(cfg)
+    current = read_py_value(cfg.mp_src / "version.py", "APP_VERSION")
+    if not current:
+        log(f"错误: 无法从 {cfg.mp_src / 'version.py'} 读取 APP_VERSION")
+        return EXIT_FAILED
+    current_fe = state.get("frontend_version") or \
+        read_py_value(cfg.mp_src / "version.py", "FRONTEND_VERSION")
+    tag = str(data.get("version") or "")
+    if not tag or version_key(tag) <= version_key(current):
+        log(f"待安装包 {tag or '(空)'} 不新于当前 {current}，清理暂存区")
+        lock = _staging_lock(cfg)
+        try:
+            clear_staging(cfg)
+        finally:
+            _release_lock(lock)
+        return EXIT_OK
+
+    # 同一个包连续装失败到上限就丢掉：否则每次启动都要重演一遍"替换→自检失败→
+    # 回滚"，白白拖慢每一次重启。丢掉之后后台会重新下载（新一轮失败计数从 0 起）。
+    failures = state.get("failures") or {}
+    if int(failures.get(tag, 0)) >= MAX_FAILURES:
+        log(f"{tag} 已连续安装失败 {failures.get(tag)} 次，丢弃暂存包（下次后台重新下载）")
+        lock = _staging_lock(cfg)
+        try:
+            clear_staging(cfg)
+            state.pop("staged", None)
+            save_state(cfg, state)
+        finally:
+            _release_lock(lock)
+        return EXIT_FAILED
+
+    root = cfg.staging_dir / str(data.get("root") or tag)
+    src_root = root / str(data.get("backend") or "src")
+    fe_staged = root / str(data["frontend"]) if data.get("frontend") else None
+    broken = ""
+    if not src_root.is_dir() or not (src_root / "version.py").is_file():
+        broken = f"暂存的后端目录不完整（{src_root}）"
+    elif fe_staged is not None and not fe_staged.is_dir():
+        # 清单说有前端包、目录却没了：宁可这次不装，也不能装出"后端新版 +
+        # 前端旧版"的组合（前端版本号对不上时界面会白屏）。
+        broken = f"暂存的前端目录不完整（{fe_staged}）"
+    if broken:
+        log(f"错误: {broken}，清理暂存区并跳过本次安装")
+        lock = _staging_lock(cfg)
+        try:
+            clear_staging(cfg)
+        finally:
+            _release_lock(lock)
+        return EXIT_FAILED
+
+    lock = _staging_lock(cfg)
+    try:
+        ensure_writable(cfg.mp_src)
+        ensure_writable(cfg.frontend_dir)
+        log(f"==> 安装后台已下载的更新 {current} -> {tag}"
+            f"（前端 {'含' if fe_staged is not None else '不变'}）")
+        rc = _install(cfg, state, src_root, fe_staged, tag, current, current_fe,
+                      deps_ready=bool(data.get("deps_ready", True)))
+        if rc == EXIT_UPDATED:
+            clear_staging(cfg)
+            state.pop("staged", None)
+            save_state(cfg, state)
+        return rc
+    finally:
+        _release_lock(lock)
+
+
 def do_update(cfg: Config, args) -> int:
     state = load_state(cfg)
-    now = time.time()
-
-    if not args.force:
-        if not cfg.get_bool("MP_AUTO_UPDATE", True):
-            log("自动更新已关闭（MP_AUTO_UPDATE=0），跳过")
-            return EXIT_OK
-        if cfg.channel == "off":
-            log("更新通道为 off，跳过")
-            return EXIT_OK
-        last = float(state.get("checked_at") or 0)
-        interval = max(cfg.get_int("MP_UPDATE_INTERVAL", 21600), 0)
-        if last and now - last < interval:
-            log(f"距上次检查仅 {int(now - last)}s（间隔 {interval}s），跳过")
-            return EXIT_OK
-
+    if not _auto_gate(cfg, state, args):
+        return EXIT_OK
     current = read_py_value(cfg.mp_src / "version.py", "APP_VERSION")
     if not current:
         log(f"错误: 无法从 {cfg.mp_src / 'version.py'} 读取 APP_VERSION")
@@ -2251,14 +2828,14 @@ def do_update(cfg: Config, args) -> int:
         log(f"发现上游更新产物: {tag}")
     else:
         tag, meta = fetch_latest_release(cfg)
-    state["checked_at"] = now
+    state["checked_at"] = time.time()
     if not tag:
         state["last_error"] = "无法获取上游最新版本（API 与网页通道均不可达，或通道内无匹配版本）"
         # 网络抖动不该让应用整整一个检查周期（默认 6h）都不再查：失败只冷却
         # RETRY_AFTER_FAILURE。把 checked_at 记在"interval - 重试间隔"之前，
         # 等价于下次检查提前到 RETRY_AFTER_FAILURE 之后。
         interval = max(cfg.get_int("MP_UPDATE_INTERVAL", 21600), 0)
-        state["checked_at"] = now - max(interval - RETRY_AFTER_FAILURE, 0)
+        state["checked_at"] = time.time() - max(interval - RETRY_AFTER_FAILURE, 0)
         save_state(cfg, state)
         log("错误: " + state["last_error"])
         log("      提示: 内置镜像不可用时，可在 app.env 里用 GITHUB_PROXY_MIRRORS="
@@ -2284,8 +2861,6 @@ def do_update(cfg: Config, args) -> int:
     work = cfg.tmp_dir / "mp-update"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-    backup_dir = cfg.backup_root / time.strftime("%Y%m%d-%H%M%S")
-    moves = []
     try:
         # 1) 后端源码（优先复用上游已下载的包）
         if prepared:
@@ -2294,41 +2869,22 @@ def do_update(cfg: Config, args) -> int:
         else:
             log(f"==> 下载后端源码 {tag} ...")
             # 下载与解压合成一步（fetch_zip）：边收边写，省掉"整包落盘再读回
-            # 解压"的一次往返；读超时压缩、卡死换通道、分段并发都在里面。
+            # 解压"的一次往返；读超时压缩、卡死换通道、速率过低下换通道、
+            # 分段并发都在里面。
             #
             # 整步重试：fetch_zip 内部已经逐通道降级，走到这里还能失败，说明
             # **所有通道在这一次都卡住了** —— 而实测镜像的抖动是分钟级的
             # （同一份 9.5MB 包，三次连测分别 10.3s / 23.3s / 全通道失败）。
             # 一次失败就记进 failures、下次重启才重试，等于把一个可自愈的网络
             # 抖动升级成"这次重启不升级"。这里对**下载+解压**这一步整体重试，
-            # 不碰任何已替换的代码（替换在步骤 4 才发生），所以重试是安全的。
+            # 不碰任何已替换的代码（替换在 _install 里才发生），所以重试是安全的。
             src_root = _retry_zip(BACKEND_ZIP.format(repo=BACKEND_REPO, tag=tag),
                                   work / "src", cfg.proxies, "后端源码")
-        if not (src_root / "app").is_dir() or not (src_root / "version.py").is_file():
-            raise UpdateError("后端包结构异常（缺少 app/ 或 version.py）")
-        new_version = read_py_value(src_root / "version.py", "APP_VERSION")
-        if not new_version or version_key(new_version) != version_key(tag):
-            raise UpdateError(f"后端包版本与 tag 不一致（{new_version} != {tag}）")
+        _validate_backend(src_root, tag)
         new_fe = read_py_value(src_root / "version.py", "FRONTEND_VERSION")
         fix_permissions(src_root)
 
-        # 2) 依赖预检（放在替换之前：装依赖失败就不用动代码）
-        base_pins = packaged_pins(cfg)
-        pins, missing = plan_dependencies(cfg, src_root, base_pins)
-        if pins:
-            log(f"==> 依赖差异: {len(pins)} 个（新增 {len(missing)}: "
-                f"{', '.join(missing[:8]) if missing else '无'}）")
-        if not cfg.get_bool("MP_UPDATE_DEPS", True):
-            if missing:
-                raise UpdateError(
-                    "新版本需要新增依赖 " + ", ".join(missing[:8]) +
-                    "，但 MP_UPDATE_DEPS=0；请开启依赖同步或重新安装应用")
-            if pins:
-                log("警告: MP_UPDATE_DEPS=0，跳过依赖同步（可能缺少模块）")
-        elif pins and not install_dependencies(cfg, pins):
-            raise UpdateError("依赖同步失败（详见日志），已保持当前版本")
-
-        # 3) 前端
+        # 2) 前端
         fe_staged = None
         if new_fe and new_fe != current_fe:
             if prepared and prepared.get("frontend"):
@@ -2339,62 +2895,16 @@ def do_update(cfg: Config, args) -> int:
                 fe_staged = _retry_zip(FRONTEND_ZIP.format(repo=FRONTEND_REPO,
                                                            tag=new_fe),
                                        work / "fe", cfg.proxies, "前端")
-            if not (fe_staged / "index.html").is_file() and not (fe_staged / "dist" / "index.html").is_file():
-                raise UpdateError("前端包结构异常（缺少 index.html）")
+            _validate_frontend(fe_staged)
             fix_permissions(fe_staged)
         elif new_fe:
             log(f"==> 前端版本未变化（{new_fe}），跳过下载")
 
-        # 4) 替换（备份 -> 移动 -> 回填资源）
-        log(f"==> 应用更新 {current} -> {new_version}")
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        moves = stage_replace(src_root, cfg.mp_src, backup_dir)
-        if not moves:
-            raise UpdateError("没有任何内容被替换，疑似包结构异常")
-        restore_helper_resources(backup_dir, cfg.mp_src)
-        if prepared and prepared.get("resources"):
-            apply_resource_files(cfg, prepared["resources"])
-        # 资源回填失败等于"更新成功但起不来"，必须在回滚窗口内拦住。
-        # 只验文件存在性（不 import sites —— 它是 Cython 扩展，导入需要完整
-        # 依赖环境，而这里只想挡住"资源根本没搬过来"这一类问题）。
-        verify_site_resources(cfg.mp_src)
-        if fe_staged is not None:
-            replace_frontend(fe_staged, cfg.frontend_dir, backup_dir)
-            current_fe = new_fe
-        # 刷新随包分发的锁定清单：它不在上游 zip 里（构建时由 uv 生成），
-        # 更新后需按新 uv.lock 重写，否则下次更新时"候选依赖范围"会一直停留在
-        # 打包时的旧集合，新增依赖可能被误判为"其他平台专有"而跳过。
-        refresh_lock_file(cfg, src_root, base_pins)
-
-        # 5) 自检，失败即回滚
-        smoke_test(cfg)
-    except Exception as e:  # noqa: BLE001 - 任何异常都要回滚，绝不留半新半旧
-        log(f"错误: 更新失败: {e}")
-        try:
-            rollback(moves, backup_dir, cfg.frontend_dir)
-        except Exception as re_:  # noqa: BLE001
-            log(f"错误: 回滚失败（请手动检查 {backup_dir}）: {re_}")
-        failures = state.get("failures") or {}
-        failures[str(tag)] = int(failures.get(str(tag), 0)) + 1
-        state.update({"failures": failures, "last_error": str(e), "checked_at": time.time()})
-        save_state(cfg, state)
-        return EXIT_FAILED
+        # 3) 依赖 + 替换 + 自检：与启动路径共用 _install，避免两份实现漂移
+        return _install(cfg, state, src_root, fe_staged, tag, current, current_fe,
+                        prepared=prepared)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-
-    consume_upstream_manifest(prepared)
-    state.update({
-        "backend_version": new_version,
-        "frontend_version": current_fe,
-        "updated_at": time.time(),
-        "last_error": None,
-        "failures": {},
-    })
-    save_state(cfg, state)
-    prune_backups(cfg.backup_root)
-    log(f"==> 更新完成: {current} -> {new_version}")
-    log(f"    备份保留在 {backup_dir}（可用 --rollback 回退）")
-    return EXIT_UPDATED
 
 
 def do_check(cfg: Config) -> int:
@@ -2418,6 +2928,11 @@ def do_check(cfg: Config) -> int:
 
 
 def do_rollback(cfg: Config) -> int:
+    # 回滚是"这个版本我不要了"的最终表达：暂存区里那个待安装的包必须一起丢掉，
+    # 否则下次启动 --apply-staged 会把它原样装回来，用户看到的就是"回滚无效"。
+    if cfg.staging_dir and cfg.staging_dir.exists():
+        clear_staging(cfg)
+        log("==> 已丢弃暂存区里待安装的新版本")
     if not cfg.backup_root.exists():
         log("没有可用的备份")
         return EXIT_FAILED
@@ -2464,6 +2979,13 @@ def main() -> int:
     # "更新检查未完成（rc=2）"）。历史上这个功能因此一次都没生效过。
     parser.add_argument("--auto", action="store_true",
                         help="遵守 MP_AUTO_UPDATE 开关与检查冷却（启动路径用，默认行为）")
+    # --stage / --apply-staged 把原来"下载+安装"的一趟拆成两段，见文件头。
+    # cmd/main 启动时：先 --apply-staged（本地安装，不联网），起应用之后
+    # 再在后台 --stage（下载，慢也无所谓）。
+    parser.add_argument("--stage", action="store_true",
+                        help="只下载新版本到暂存区（不替换代码），供下次启动安装")
+    parser.add_argument("--apply-staged", action="store_true",
+                        help="安装暂存区里已下载好的版本（不联网）")
     args = parser.parse_args()
 
     cfg = Config()
@@ -2475,6 +2997,10 @@ def main() -> int:
         return EXIT_USAGE
 
     try:
+        if args.apply_staged:
+            return do_apply_staged(cfg, args)
+        if args.stage:
+            return do_stage(cfg, args)
         if args.resources:
             if args.check:
                 print(json.dumps(check_resources(cfg), ensure_ascii=False, indent=2))

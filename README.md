@@ -8,7 +8,7 @@
 - **统一网关接入**：通过 fnOS 统一网关 + 反向代理嵌入桌面 iframe，自动校验 NAS 登录态
 - **系统 Python 运行时**：使用 fnOS 提供的 CPython 3.14，第三方依赖安装到独立 venv，不污染系统环境
 - **SQLite 数据库**：默认 SQLite，无需额外安装 PostgreSQL
-- **重启即升级**：应用每次启动前自动检查上游 Release 并就地更新，无需重新构建 fpk
+- **重启即换版**：新版本在后台下载好，重启时只做本地替换（不联网），无需重新构建 fpk
 - **生命周期管理**：安装向导、启停控制、升级数据备份/恢复、卸载数据保留/删除
 
 ## 环境要求
@@ -64,13 +64,15 @@ appcenter-cli install-fpk moviepilot-<version>-amd64.fpk
 
 `gateway-proxy.py` 会把 `Authorization` 改名为 `X-MP-Auth` 再发出（fnOS 网关会把该头当成自己的令牌校验，不通过就返回 `200 text/plain "invalid token"`，请求到不了应用），代理转发时再还原。
 
-## 上游自动更新（重启即升级）
+## 上游自动更新（重启即换版，下载在后台）
 
-上游发新版本时**不需要重新构建 fpk**：应用每次启动（含重启）前检查上游 Release，有新版就下载并就地替换后端源码与前端 dist，然后用新代码启动。
+上游发新版本时**不需要重新构建 fpk**：应用运行期间在后台查版本、下载新包（后端源码 + 前端 dist + 依赖），落到 `config/update-staging/`；等下次启动时**只做本地替换**（几十秒到两三分钟），不联网。
 
-- **装包/升级后的那次自动启动不检查**：安装、升级回调结束后 fnOS 会自动拉起应用，那一刻程序目录刚被整包替换，联网查询注定返回"已是最新"，还会把启动脚本拖过应用中心的启动超时（表现为一直"启用中"）。所以回调里留一个一次性标记，`cmd/main start` 取走即删；**只有你主动重启**（或手动执行 `./cmd/main start` / `update`）才联网检查。标记带 15 分钟时效（`MP_SKIP_UPDATE_TTL`），过期不吞手动重启
+- **为什么拆成两段**：一轮更新里只有下载是慢的。实测直连 `objects.githubusercontent.com` 只有 7 KB/s，可用加速源 0.1~0.2 MB/s，40 MB 的包要 4~6 分钟；而它原来挂在启动路径上，这段时间应用是停着的 —— 感受到的就是"重启要等好几分钟"。现在下载在后台跑完，重启的耗时与 GitHub 通不通无关
+- **装包/升级后的那次自动启动不检查**：安装、升级回调结束后 fnOS 会自动拉起应用，那一刻程序目录刚被整包替换，联网查询注定返回"已是最新"，还会把启动脚本拖过应用中心的启动超时（表现为一直"启用中"）。所以回调里留一个一次性标记，`cmd/main start` 取走即删；**只有你主动重启**（或手动执行 `./cmd/main start` / `update`）才会在起来之后开始后台下载。标记带 15 分钟时效（`MP_SKIP_UPDATE_TTL`），过期不吞手动重启。注意这个标记只跳过**联网**，不跳过"安装已下好的包"（那是纯本地活）
 - 主程序与**站点资源**（站点认证扩展 + 站点索引）是**两条独立发布通道**，各自检查、各自开关与冷却
-- 更新流程：查版本 → 下载后端 zip（校验结构与版本）→ 依赖预检 → 备份替换（含资源包回填）→ 前端 dist 替换 → 自检（失败**整树回滚**）→ 写状态文件（保留最近 2 代备份）
+- 更新流程（分两段）：后台 `--stage` = 查版本 → 下载后端 zip（校验结构与版本）→ 下载前端 dist → 预装依赖 → 写清单（清单最后原子写，有清单才算整包可用）；启动 `--apply-staged` = 备份替换（含资源包回填）→ 前端替换 → 自检（失败**整树回滚**）→ 写状态文件 → 清暂存区（保留最近 2 代备份）
+- 手动 `./cmd/main update` 仍然是"一趟做完"（查 → 下 → 装 → 重启），只是同样有超时上限
 - 若 MoviePilot 界面已下载过更新包（`config/temp/movietpilot-update/`），更新器直接复用，不重复下载
 - 版本发现四级降级：`api.github.com` 直连 → 网页 `releases/latest` → `releases.atom` → 分支 `version.py`
 - 上游对同一版本重新打包（如 `v3.0.10-1`）按**正式版**处理，且 `v3.0.10-1 > v3.0.10`
@@ -82,15 +84,24 @@ appcenter-cli install-fpk moviepilot-<version>-amd64.fpk
 | `MP_AUTO_UPDATE` | `1` | 主程序自更新总开关 |
 | `MP_UPDATE_CHANNEL` | `release` | `release` 仅正式版 / `prerelease` 含测试版 / `off` 关闭 |
 | `MP_UPDATE_INTERVAL` | `21600` | 检查间隔（秒）；站点资源共用此间隔，各记各的时间戳 |
+| `MP_UPDATE_TIMEOUT` | `1800` | **后台下载**的超时（秒）。不再卡启动，可给足：1800s 覆盖到 30 KB/s 的极慢通道 |
+| `MP_APPLY_TIMEOUT` | `300` | **启动时安装**暂存包的超时（秒，纯本地替换 + 自检）。不要低于 180s：自检内部有 180s 的 import 超时，外层先 kill 会留下替换了一半的树 |
+| `MP_RESOURCES_TIMEOUT` | `300` | 站点资源同步的超时（秒） |
 | `MP_UPDATE_DEPS` | `1` | 是否同步 Python 依赖；关闭且新版有新增依赖时会**拒绝更新** |
 | `MP_AUTO_UPDATE_RESOURCE` | `1` | 是否同步站点资源 |
 | `MP_GATEWAY_AUTOLOGIN` | `0` | 网关免登录：凭飞牛登录态直接进 MoviePilot，跳过 MP 登录页（见下节，**会放大权限**） |
 | `GITHUB_PROXY` | `https://gh-proxy.com/` | 加速前缀，只作用于 `github.com` 系 URL；`api.github.com` 一律直连 |
-| `GITHUB_PROXY_MIRRORS` | `https://v4.gh-proxy.org/,https://ghfast.top/,https://ghproxy.imciel.com/` | 额外加速前缀，逗号分隔，如 `https://a/,https://b/` |
+| `GITHUB_PROXY_MIRRORS` | `https://gh-proxy.com/,https://v4.gh-proxy.org/` | 额外加速前缀，逗号分隔，如 `https://a/,https://b/` |
 
-> 下载策略：**先直连，超时再加速**（直连只给 8 秒判死）；加速源清单与顺序参照同作者的
-> fnos-qbittorrent：`gh-proxy.com` → `v4.gh-proxy.org` → `ghfast.top` → `ghproxy.imciel.com`
-> （与 `build.py` 的 `PROXIES` 逐项一致，H21b 钉住）。`v4.gh-proxy.org` 必须带 `v4.` 前缀。
+> 下载策略：**先直连，再加速 — 但慢通道会被判死**。直连只给 8 秒判死，且连续 15 秒
+> （`RATE_WINDOW`）吞吐低于 60 KB/s（`RATE_FLOOR`）就直接换下一条 —— 这条"速率下限"
+> 是"重启要等好几分钟"的直接原因：直连传 release 资产被限到 7 KB/s，属于"慢但在动"，
+> 旧逻辑里永远不换道，直到把整个超时耗光。
+>
+> 加速源按实测收敛（2026-12-15，40 MB 真实前端包）：`gh-proxy.com` → `v4.gh-proxy.org`。
+> `ghfast.top` / `ghproxy.imciel.com` 20 秒内连 TCP 都建不起来，`gh.dpik.top` 长连接掉速到 0，
+> 三条都已移除并进 `DEAD_PROXIES` 黑名单 —— **老安装的 `app.env` 里残留它们也会被过滤**。
+> 清单与 `build.py` 的 `PROXIES` 逐项一致（H21b 钉住）。`v4.gh-proxy.org` 必须带 `v4.` 前缀。
 > 镜像均为第三方服务，介意供应链风险可换成自建或可信镜像。
 
 ### 网关免登录（`MP_GATEWAY_AUTOLOGIN`，默认关闭）
@@ -288,6 +299,6 @@ python tools/autologin_smoke.py   # 网关免登录：起真实 node 前端服�
 
 ## 致谢与许可
 
-基于 [MoviePilot](https://github.com/jxxghp/MoviePilot)、[MoviePilot-Frontend](https://github.com/jxxghp/MoviePilot-Frontend)、[MoviePilot-Resources](https://github.com/jxxghp/MoviePilot-Resources)（均 GPL-3.0，版权归 jxxghp），运行时来自 [python-build-standalone](https://github.com/astral-sh/python-build-standalone)（PSF-2.0）、依赖管理用 [uv](https://github.com/astral-sh/uv)（MIT / Apache-2.0），运行环境由 [fnOS](https://www.fnnas.com/) 提供。下载加速由 [gh.dpik.top](https://gh.dpik.top/)、[v4.gh-proxy.org](https://v4.gh-proxy.org/) 等镜像提供。
+基于 [MoviePilot](https://github.com/jxxghp/MoviePilot)、[MoviePilot-Frontend](https://github.com/jxxghp/MoviePilot-Frontend)、[MoviePilot-Resources](https://github.com/jxxghp/MoviePilot-Resources)（均 GPL-3.0，版权归 jxxghp），运行时来自 [python-build-standalone](https://github.com/astral-sh/python-build-standalone)（PSF-2.0）、依赖管理用 [uv](https://github.com/astral-sh/uv)（MIT / Apache-2.0），运行环境由 [fnOS](https://www.fnnas.com/) 提供。下载加速由 [gh-proxy.com](https://gh-proxy.com/)、[v4.gh-proxy.org](https://v4.gh-proxy.org/) 等镜像提供。
 
 本应用包**整体基于 GPL-3.0 发布**，封装代码（`cmd/`、`app/bin/`、`wizard/`、`build.py` 等）同样以 GPL-3.0 授权。全文见 `LICENSE`，第三方许可见 `THIRD-PARTY-LICENSES`。本应用包仅为第三方封装，请自行评估使用风险。

@@ -98,15 +98,13 @@ FNPACK_VERSION = "1.3.4"
 # 参照文件的选型依据（真机长期验证）：
 #   gh-proxy.com       多轮 0.95~6.4 MB/s，最稳
 #   v4.gh-proxy.org    与 gh-proxy.com 同一后端（etag / x-cache-hits 一致），节点切换
-#   ghfast.top         独立运营，抖动极大（1.8 MB/s ~ 100s 超时）
-#   ghproxy.imciel.com 独立运营，0.5~0.9 MB/s
-# 本机复核（39.8MB 真实前端包）：gh-proxy.com 完整拉完 64.8s；旧列表里的
-# gh.dpik.top 258s 只收到 0.38MB（长连接掉速到 0），已按参照文件移除。
+# 2026-12-15 本机复核（40.2MB 真实前端包，家宽）：前两条仍可用（0.11~0.18 MB/s）；
+# 旧列表里的 ghfast.top / ghproxy.imciel.com 已经 20s 内连 TCP 都建不起来
+# （HTTP 000），gh.dpik.top 更早就是长连接掉速到 0 —— 三条都已移除，
+# 且运行时的 DEAD_PROXIES 会把 app.env 里残留的同名镜像一并过滤掉。
 PROXIES = (
     "https://gh-proxy.com/",
     "https://v4.gh-proxy.org/",
-    "https://ghfast.top/",
-    "https://ghproxy.imciel.com/",
 )
 
 # 自带 Python 运行时：MoviePilot V3 的 pyproject 要求 requires-python >=3.14，

@@ -146,15 +146,37 @@ is_running() {
 }
 
 # ---------------------------------------------------------------------------
-# 自更新：启动前检查上游 Release 并就地升级
+# 自更新：后台下载，启动时本地安装（两段式）
 # ---------------------------------------------------------------------------
-# 上游发新版本时无需重新构建 fpk —— mp_updater.py 会下载新版后端源码与前端
-# dist 就地替换，随后本脚本照常用新代码启动。更新失败一律不影响启动：
-# 更新器内部已回滚，这里只记录退出码。
-#   --auto  ：遵守 app.env 的 MP_AUTO_UPDATE 开关与检查冷却（启动路径用）
-#   --force ：忽略开关与冷却（手动 update 子命令用）
-# 退出码：0 无需更新 / 10 主程序已更新 / 11 站点资源已更新 / 124 超时 / 其它 失败
+# 为什么拆成两段：一轮自更新里只有"下载"是慢的（实测直连 objects.githubusercontent.com
+# 只有 7KB/s，可用镜像 0.1~0.2MB/s，50MB 包要 4~6 分钟）。它原来挂在启动路径上，
+# 这段时间应用是停着的 —— 用户看到的就是"重启要等好几分钟"。
+# 现在：
+#   启动时  run_updater --apply-staged  ← 纯本地：备份 + 替换 + 自检，不联网
+#   起来后  run_updater_bg --stage       ← 后台下载下一个包，慢也无所谓
+# 失败一律不影响启动：更新器内部已回滚，这里只记录退出码。
+#   --auto   ：遵守 app.env 的 MP_AUTO_UPDATE 开关与检查冷却（启动路径用）
+#   --force  ：忽略开关与冷却（手动 update 子命令用）
+# 退出码：0 无需更新 / 10 主程序已更新 / 11 站点资源已更新 / 12 已下载待安装
+#         / 124 超时 / 其它 失败
+# 三个阶段各用一个超时，共用一个值只会让快的等慢的、慢的被快的截断：
+#   MP_APPLY_TIMEOUT     启动路径装暂存包（纯本地替换 + 自检）。实测同一台 NAS 上
+#                        替换 + 自检是分钟级（旧版那一轮 3 分 16 秒里大头是下载），
+#                        300s 留了近一倍余量。更新器会用 MP_UPDATER_TIMEOUT 把自检
+#                        预算压进这个窗口，不会出现"自检本来就更长、被外层 kill 在
+#                        替换完还没写状态"的中间态。
+#   MP_UPDATE_TIMEOUT    后台下载。唯一真正吃网络的一段，且不再占用户时间，
+#                        1800s 足以覆盖 30KB/s 的极慢通道（50MB ≈ 28 分钟）。
+#   MP_RESOURCES_TIMEOUT 站点资源同步（认证扩展 + 站点索引），包小但仍要联网。
+MP_APPLY_TIMEOUT="${MP_APPLY_TIMEOUT:-300}"
+MP_UPDATE_TIMEOUT="${MP_UPDATE_TIMEOUT:-1800}"
+MP_RESOURCES_TIMEOUT="${MP_RESOURCES_TIMEOUT:-300}"
+MP_CHECK_TIMEOUT="${MP_CHECK_TIMEOUT:-120}"
+
+# run_updater <超时秒数> [更新器参数...]
 run_updater() {
+    local limit="${1:-${MP_UPDATE_TIMEOUT}}"
+    shift 2>/dev/null || true
     [ -f "$MP_UPDATER" ] || { log "跳过更新检查：缺少 ${MP_UPDATER}"; return 0; }
     [ -x "$APP_PYTHON" ] || { log "跳过更新检查：Python 运行时不存在（${APP_PYTHON}）"; return 0; }
     mkdir -p "${MP_TMP}" 2>/dev/null || true
@@ -163,11 +185,14 @@ run_updater() {
     export MP_SRC FRONTEND_DIR CONFIG_DIR APP_PYTHON MP_TMP SHARE_LOG
     export TRIM_PKGTMP="$MP_TMP"
     export MP_UPDATE_LOG="$UPDATE_LOG"
+    # 把自己这一档的超时也告诉更新器：它的自检（import 180s + 编译 600s）会按这个
+    # 窗口收敛，避免被外层 kill 在"树已替换、状态未写"的中间态。
+    export MP_UPDATER_TIMEOUT="$limit"
     local rc=0
-    log "==> 检查上游更新（$*）"
+    log "==> 运行更新器（$*，超时 ${limit}s）"
     : > "$UPDATE_STDIO_LOG"
     if command -v timeout >/dev/null 2>&1; then
-        timeout "${MP_UPDATE_TIMEOUT:-600}" "$APP_PYTHON" "$MP_UPDATER" "$@" \
+        timeout "$limit" "$APP_PYTHON" "$MP_UPDATER" "$@" \
             >> "$UPDATE_STDIO_LOG" 2>&1 || rc=$?
     else
         # 没有 coreutils timeout 时直接跑（更新器自身对各步都有超时）
@@ -175,8 +200,9 @@ run_updater() {
     fi
     # 更新器自己的日志已经由它写进 UPDATE_LOG（MP_UPDATE_LOG）；这里只把 stdio 里
     # 它没覆盖到的部分（traceback、timeout 提示）补进去，排障线索不丢也不重复。
-    # 11 与 10 一样算"成功"，不补 stdio。
-    if [ -s "$UPDATE_STDIO_LOG" ] && [ "$rc" != "0" ] && [ "$rc" != "10" ] && [ "$rc" != "11" ]; then
+    # 10 / 11 / 12 都是"正常结束"，不补 stdio。
+    if [ -s "$UPDATE_STDIO_LOG" ] && [ "$rc" != "0" ] && [ "$rc" != "10" ] \
+        && [ "$rc" != "11" ] && [ "$rc" != "12" ]; then
         {
             echo "$(date '+%Y-%m-%d %H:%M:%S') - [cmd/main] 更新器 stdio 末尾（rc=$rc）"
             tail -n 20 "$UPDATE_STDIO_LOG"
@@ -191,11 +217,58 @@ run_updater() {
                  mp_secure_venv "$(mp_runtime_dir 2>/dev/null || echo "${VENV_DIR}")" 2>/dev/null || true
              fi
              ;;
-        124) log "==> 更新检查超时（${MP_UPDATE_TIMEOUT:-600}s），继续使用当前版本" ;;
         11)  log "==> 已更新站点资源（认证扩展 + 站点索引）" ;;
-        *)   log "==> 更新检查未完成（rc=$rc），继续使用当前版本" ;;
+        12)  log "==> 新版本已下载完成，将在下次启动时安装（本次不重启）" ;;
+        124) log "==> 更新操作超时（${limit}s），继续使用当前版本" ;;
+        *)   log "==> 更新操作未完成（rc=$rc），继续使用当前版本" ;;
     esac
     return $rc
+}
+
+# run_updater_bg <超时秒数> [更新器参数...]
+# 与 run_updater 的区别只有三点：脱离前台、stdio 各自一个文件、不等待结束。
+# 用于"应用已经起来了，慢慢在后台查版本/下载下一个包"。
+run_updater_bg() {
+    local limit="${1:-${MP_UPDATE_TIMEOUT}}"
+    shift 2>/dev/null || true
+    [ -f "$MP_UPDATER" ] || return 0
+    [ -x "$APP_PYTHON" ] || return 0
+    mkdir -p "${MP_TMP}" 2>/dev/null || true
+    # 连点重启会各起一个后台下载：它们抢同一个 staging 目录，虽然更新器内部有
+    # flock 兜着，但没必要让第二个进程白跑一遍探测。按本应用的绝对路径匹配。
+    if pgrep -f "${MP_UPDATER} .*--stage" >/dev/null 2>&1; then
+        log "==> 后台更新下载已在进行，跳过本次"
+        return 0
+    fi
+    local bg_log="${MP_TMP}/${APP_NAME}-updater-bg.log"
+    local wrap=""
+    command -v setsid >/dev/null 2>&1 && wrap="setsid"
+    log "==> 后台检查并下载上游更新（不阻塞启动，超时 ${limit}s）"
+    (
+        export MP_SRC FRONTEND_DIR CONFIG_DIR APP_PYTHON MP_TMP SHARE_LOG
+        export TRIM_PKGTMP="$MP_TMP"
+        export MP_UPDATE_LOG="$UPDATE_LOG"
+        export MP_UPDATER_TIMEOUT="$limit"
+        local rc=0
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - 后台更新器启动（$*，超时 ${limit}s）"
+        if command -v timeout >/dev/null 2>&1; then
+            $wrap timeout "$limit" "$APP_PYTHON" "$MP_UPDATER" "$@"
+            rc=$?
+        else
+            $wrap "$APP_PYTHON" "$MP_UPDATER" "$@"
+            rc=$?
+        fi
+        case "$rc" in
+            0)   log "==> 后台检查完成：已是最新版本" ;;
+            12)  log "==> 后台下载完成：新版本已就绪，下次启动自动安装" ;;
+            124) log "==> 后台下载超时（${limit}s），下次启动会重试" ;;
+            *)   log "==> 后台下载未完成（rc=$rc），详见 ${bg_log}" ;;
+        esac
+        echo "$(date '+%Y-%m-%d %H:%M:%S') - 后台更新器结束 rc=$rc"
+        exit 0
+    ) >> "$bg_log" 2>&1 &
+    disown 2>/dev/null || true
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -215,7 +288,9 @@ repair_resources() {
         1) log "==> 警告：站点资源缺失且本机无法修复（详见 ${UPDATE_LOG}），后端可能启动失败" ;;
         *) log "==> 站点资源检查未完成（rc=$rc），继续启动" ;;
     esac
-    return 0
+    # 返回真实结果：调用方用它决定"资源同步能不能也扔到后台"（缺资源时后端
+    # 直接起不来，那种情况必须前台等它同步完，不能先起应用）。
+    return $rc
 }
 
 # ---------------------------------------------------------------------------
@@ -353,25 +428,36 @@ start)
         mp_env_ensure_secret "${CONFIG_DIR}/app.env" "SECRET_KEY"
         mp_env_ensure_secret "${CONFIG_DIR}/app.env" "RESOURCE_SECRET_KEY"
     fi
-    # 重启即升级：只在真正需要时才会下载（有版本才联网），失败不影响启动。
-    if [ "${SKIP_STARTUP_UPDATE}" != "1" ]; then
-        run_updater --auto || true
-    fi
+    # 启动路径只做本地活：把上次后台下载好的包装上（--apply-staged，**不联网**）。
+    # 装完立刻起应用；联网下载挪到 start_app 之后的后台任务里（见下）。
+    # 这样"重启"的耗时与 GitHub 通不通、快不快彻底解耦。
+    # 注意 --apply-staged 不受 SKIP_STARTUP_UPDATE 影响：那个标记的含义是
+    # "刚安装/升级完，不用再查有没有新版"，不是"暂存包也别装"。
+    run_updater "$MP_APPLY_TIMEOUT" --apply-staged || true
     # 更新器会替换整个 app/，资源回填有可能落在旧目录，启动前统一对位一次
     repair_resources
-    # 站点资源（认证扩展 sites.* + 站点索引 user.sites.v3.bin）由独立仓库发布，
-    # 与主程序版本无关：主程序没有新版时它同样可能有新版。所以单独走一次检查。
-    # 顺序放在 repair_resources 之后：先确保资源在**新版代码认的目录**里，再谈升版本。
-    # 与主程序更新一样，失败只记日志，绝不阻塞启动（资源旧一点只是站点少，
-    # 起不来是全站不可用）。
-    if [ "${SKIP_STARTUP_UPDATE}" != "1" ]; then
-        run_updater --resources --auto || true
-    fi
+    RES_OK=$?
     # 以上任何一步换掉 app/ 都会连带清空 app/plugins（插件源码），这里在启动前
     # 统一对位一次：插件源码落到数据目录，源码树用软链指过去。
     repair_plugins
     start_app || exit 1
     log "=== started ==="
+    # 应用已经起来了，接下来才需要联网：查版本 + 下载下一个包。失败只记日志，
+    # 不影响正在运行的服务（下载产物落在 CONFIG_DIR/update-staging，下次启动装）。
+    if [ "${SKIP_STARTUP_UPDATE}" != "1" ]; then
+        run_updater_bg "$MP_UPDATE_TIMEOUT" --stage --auto
+        # 站点资源（认证扩展 sites.* + 站点索引 user.sites.v3.bin）由独立仓库发布，
+        # 与主程序版本无关：主程序没有新版时它同样可能有新版。
+        if [ "${RES_OK}" = "0" ]; then
+            run_updater_bg "$MP_RESOURCES_TIMEOUT" --resources --auto
+        else
+            # 资源缺失是"后端起不来"的硬伤（repair_resources 已在上面报警），
+            # 这种时候不能先攒着：前台同步一次，再把文件对位一遍。
+            run_updater "$MP_RESOURCES_TIMEOUT" --resources --auto || true
+            # 刚同步下来的资源可能仍落在旧目录（新版代码认的目录变过），再对位一次
+            repair_resources
+        fi
+    fi
     exit 0
     ;;
 update)
@@ -383,9 +469,9 @@ update)
         "$0" stop
         sleep 2
     fi
-    run_updater --force || true
+    run_updater "$MP_UPDATE_TIMEOUT" --force || true
     # 主程序更新可能顺带换了资源目录结构，这里补一次资源同步（--force 忽略冷却）
-    run_updater --resources --force || true
+    run_updater "$MP_RESOURCES_TIMEOUT" --resources --force || true
     tail -n 30 "$UPDATE_LOG" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
     if [ "$was_running" = "1" ]; then
         "$0" start
@@ -395,8 +481,8 @@ update)
 update-check)
     # 只检查不更新，结果写入 update.log 与临时日志文件
     log "=== 更新检查 ==="
-    run_updater --check --force || true
-    run_updater --resources --check --force || true
+    run_updater "$MP_CHECK_TIMEOUT" --check --force || true
+    run_updater "$MP_CHECK_TIMEOUT" --resources --check --force || true
     tail -n 30 "$UPDATE_LOG" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
     exit 0
     ;;
@@ -409,7 +495,7 @@ resources)
         "$0" stop
         sleep 2
     fi
-    run_updater --resources --force || true
+    run_updater "$MP_RESOURCES_TIMEOUT" --resources --force || true
     tail -n 30 "$UPDATE_LOG" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
     if [ "$was_running" = "1" ]; then
         "$0" start
@@ -444,7 +530,7 @@ rollback)
         "$0" stop
         sleep 2
     fi
-    run_updater --rollback || true
+    run_updater "$MP_APPLY_TIMEOUT" --rollback || true
     tail -n 30 "$UPDATE_LOG" > "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
     if [ "$was_running" = "1" ]; then
         "$0" start
