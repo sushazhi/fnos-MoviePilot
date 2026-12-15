@@ -431,3 +431,52 @@ mp_ensure_pkgtmp() {
     echo "$dir"
     return 0
 }
+
+# ---------------------------------------------------------------------------
+# 安装/升级后的首次启动跳过联网更新检查
+# ---------------------------------------------------------------------------
+# fnOS 应用中心在 install / upgrade 回调结束后会**自动启动**应用（不是用户点的）。
+# 这一刻程序目录刚被整包替换，version.py 就是包里那份，联网查询注定返回"已是最新"，
+# 而检查本身是四级降级 + 120s 整体预算 -- 在 GitHub 直连不通的网络上要逐级走完才
+# 失败，期间启动脚本卡在 run_updater，极易拖过应用中心的启动超时（实测 10 分钟），
+# 表现为应用永久"启用中" / "执行应用启动脚本失败"。
+#
+# 规则：
+#   * 装包（安装 / 升级）后的那次自动启动不检查（回调里先留标记，start 取走即删）
+#   * 用户主动的重启 / 启动照常检查（没有标记，走原有 --auto 逻辑）
+#   * 标记带时间戳，`MP_SKIP_UPDATE_TTL`（默认 900s）过期作废：回调写完却没人来取
+#     （例如用户选了"仅安装不启动"）时，不会把下一次真正的手动重启也吞掉
+mp_skip_update_marker() {
+    echo "${TRIM_PKGVAR:-/tmp}/${APP_NAME:-moviepilot}.skip-update-once"
+}
+
+mp_skip_update_mark() {
+    local marker user
+    marker="$(mp_skip_update_marker)"
+    mkdir -p "$(dirname "${marker}")" 2>/dev/null || return 1
+    printf '%s\n' "$(date +%s)" > "${marker}" 2>/dev/null || return 1
+    if user="$(mp_app_user 2>/dev/null)"; then
+        chown "${user}:${user}" "${marker}" 2>/dev/null || true
+    fi
+    chmod 600 "${marker}" 2>/dev/null || true
+    return 0
+}
+
+# 有有效标记就返回 0（并删除标记：只跳过一次），否则返回 1。
+mp_skip_update_take() {
+    local marker ts now ttl
+    marker="$(mp_skip_update_marker)"
+    [ -f "${marker}" ] || return 1
+    ts="$(cat "${marker}" 2>/dev/null)"
+    rm -f "${marker}" 2>/dev/null || true
+    case "${ts}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    now="$(date +%s)"
+    ttl="${MP_SKIP_UPDATE_TTL:-900}"
+    case "${ttl}" in
+        ''|*[!0-9]*) ttl=900 ;;
+    esac
+    [ $((now - ts)) -le "${ttl}" ] || return 1
+    return 0
+}

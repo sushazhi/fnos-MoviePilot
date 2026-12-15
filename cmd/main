@@ -325,6 +325,17 @@ rotate_logs
 case "${1:-}" in
 start)
     log "=== start ==="
+    # 安装/升级后的那次自动启动不联网检查（回调写了一次性标记，取走即删）；
+    # 用户主动的重启/启动没有标记，照常检查。MP_SKIP_UPDATE=1 是显式强制跳过。
+    # 放在 is_running 之前：冗余 start（应用已在运行时应用中心又拉一次）同样把
+    # 标记取走，不会留到下一次真正的用户重启去误跳。
+    SKIP_STARTUP_UPDATE=0
+    if [ "${MP_SKIP_UPDATE:-}" = "1" ]; then
+        SKIP_STARTUP_UPDATE=1
+    elif command -v mp_skip_update_take >/dev/null 2>&1 && mp_skip_update_take; then
+        SKIP_STARTUP_UPDATE=1
+        log "==> 安装/升级后的首次启动：跳过启动前联网检查"
+    fi
     # 已在运行就直接返回。下面这些步骤会替换整个 app/（更新器）并对 app/plugins 做
     # 改名 + 建链；原先 is_running 只挡在 start_app 里，等于每次冗余 start 都要先动
     # 一遍文件系统 —— 正在服务的插件目录会被挪走，正好撞上并发写插件的进程。
@@ -343,7 +354,7 @@ start)
         mp_env_ensure_secret "${CONFIG_DIR}/app.env" "RESOURCE_SECRET_KEY"
     fi
     # 重启即升级：只在真正需要时才会下载（有版本才联网），失败不影响启动。
-    if [ "${MP_SKIP_UPDATE:-}" != "1" ]; then
+    if [ "${SKIP_STARTUP_UPDATE}" != "1" ]; then
         run_updater --auto || true
     fi
     # 更新器会替换整个 app/，资源回填有可能落在旧目录，启动前统一对位一次
@@ -353,7 +364,7 @@ start)
     # 顺序放在 repair_resources 之后：先确保资源在**新版代码认的目录**里，再谈升版本。
     # 与主程序更新一样，失败只记日志，绝不阻塞启动（资源旧一点只是站点少，
     # 起不来是全站不可用）。
-    if [ "${MP_SKIP_UPDATE:-}" != "1" ]; then
+    if [ "${SKIP_STARTUP_UPDATE}" != "1" ]; then
         run_updater --resources --auto || true
     fi
     # 以上任何一步换掉 app/ 都会连带清空 app/plugins（插件源码），这里在启动前

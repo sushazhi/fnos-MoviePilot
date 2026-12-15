@@ -342,20 +342,35 @@ def contract_checks() -> None:
     check("M. run_updater 把 11 视为成功退出码",
           '[ "$rc" != "11" ]' in main and '11)  log "==> 已更新站点资源' in main)
 
-    # N. 装包升级路径必须跳过启动前的联网更新检查。
-    #    upgrade_callback 末尾会调 cmd/main restart，而 cmd/main 的 start 分支会跑
-    #    两遍 run_updater（主程序 + 站点资源）。装包这一刻程序目录刚被整包替换，
-    #    version.py 就是包里那份，联网查询注定返回"已是最新"；而该检查是四级降级
-    #    + 120s 预算，在 api.github.com 直连不通的受限网络里要逐级走完才失败，
-    #    一次升级白烧一两分钟。丢了 MP_SKIP_UPDATE=1 就会把这个耗时加回来。
+    # N. 装包升级路径必须跳过启动前的联网更新检查：
+    #    a) upgrade_callback 自己调 restart 时带 MP_SKIP_UPDATE=1；
+    #    b) 安装 / 升级回调结束后，应用中心还会自动拉起一次应用，那次没有环境变量，
+    #       所以回调里留一次性的跳过标记（lib.sh 的 mp_skip_update_*），cmd/main start
+    #       取走即删 —— 只跳过装包后的那次自动启动，用户主动重启照常联网检查。
+    #    装包这一刻程序目录刚被整包替换，version.py 就是包里那份，联网查询注定返回
+    #    "已是最新"；而该检查是四级降级 + 120s 预算，在 api.github.com 直连不通的
+    #    受限网络里要逐级走完才失败，一次升级白烧一两分钟，甚至会拖过应用中心的
+    #    启动超时（表现为永久"启用中"）。
     upgrade_cb = read(CMD / "upgrade_callback")
     check("N. upgrade_callback 重启时带 MP_SKIP_UPDATE=1",
           "MP_SKIP_UPDATE=1" in upgrade_cb)
     check("N. MP_SKIP_UPDATE=1 直接作用于 cmd/main 调用",
           'MP_SKIP_UPDATE=1 "${TRIM_APPDEST}/cmd/main" restart' in upgrade_cb)
     # N. 该开关必须真的被 cmd/main 认（否则只是个无意义的变量）。
-    check("N. cmd/main 尊重 MP_SKIP_UPDATE（跳过两段联网检查）",
-          main.count('[ "${MP_SKIP_UPDATE:-}" != "1" ]') >= 2)
+    check("N. cmd/main 尊重 MP_SKIP_UPDATE（两段联网检查都由 SKIP_STARTUP_UPDATE 判定）",
+          '[ "${MP_SKIP_UPDATE:-}" = "1" ]' in main
+          and main.count('[ "${SKIP_STARTUP_UPDATE}" != "1" ]') >= 2)
+    # N. 安装/升级后的那次自动启动必须跳过联网检查：回调留一次性标记，start 取走。
+    #    约定：装包（安装 / 升级）后应用中心会自动拉起应用，那一刻联网查新纯属白等，
+    #    还会把启动脚本拖过超时（表现为永久"启用中"）；用户主动重启照常检查。
+    check("N. install_callback 留下一次性跳过标记",
+          "mp_skip_update_mark" in install_cb)
+    check("N. upgrade_callback 也留标记（覆盖应用中心升级后的自动启动）",
+          "mp_skip_update_mark" in upgrade_cb)
+    check("N. cmd/main start 消费标记（只跳过一次）",
+          "mp_skip_update_take" in main)
+    check("N. 标记带时效，过期不吞手动重启",
+          "MP_SKIP_UPDATE_TTL" in lib and "now - ts" in lib)
     # N. 跳过联网检查时 repair_resources 仍必须执行：纯本地资源对位不能一起被跳过，
     #    否则"更新后 sites 目录错位"这类历史故障会失去启动前的自愈机会。
     check("N. 跳过更新不影响 repair_resources 执行",

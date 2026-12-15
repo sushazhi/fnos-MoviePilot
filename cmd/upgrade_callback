@@ -247,6 +247,13 @@ if [ -x "${TRIM_APPDEST}/cmd/main" ]; then
         || log "警告: 应用重启失败，请手动启动应用"
 fi
 
+# 上面的 restart 带 MP_SKIP_UPDATE=1 跳过检查但不消费标记；应用中心在升级回调后
+# 还会自动启动一次应用（不带该变量），这里留下一次性标记让那一次也跳过。
+# 真正的用户重启/启动没有标记，照常联网检查。见 lib.sh 的 mp_skip_update_*。
+if command -v mp_skip_update_mark >/dev/null 2>&1; then
+    mp_skip_update_mark || true
+fi
+
 # 清理备份
 rm -rf "${BACKUP_DIR}"
 

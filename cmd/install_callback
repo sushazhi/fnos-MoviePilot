@@ -288,5 +288,12 @@ mp_secure_config "${CONFIG_DIR}" "${ENV_FILE}" 1 || {
 }
 mp_secure_venv "${VENV_DIR}" || true
 
+# fnOS 应用中心在安装回调结束后会自动启动应用；这次启动不做联网更新检查
+# （刚装上的代码就是包内版本，查了也是白等，还会拖过启动超时）。
+# 标记一次性 + 带时效，见 lib.sh 的 mp_skip_update_*。
+if command -v mp_skip_update_mark >/dev/null 2>&1; then
+    mp_skip_update_mark || true
+fi
+
 log "=== MoviePilot 安装初始化完成 ==="
 exit 0
