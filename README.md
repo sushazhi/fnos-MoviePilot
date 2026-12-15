@@ -196,14 +196,16 @@ fnOS 应用中心只收**用当前开发者证书签名**的 `.fpk`：官方明�
 
 | 情况 | 行为 |
 |------|------|
-| 本机已 `fnpack cert import` 导入证书 | 自动签名（默认），构建后复核 `META-INF/` 三件套与每个文件的 sha256 |
-| 带 `--sign` | 必须签名，拿不到可用证书就报错退出（发布前建议显式加，避免「以为签了其实没签」） |
-| 带 `--nosign`，或本机没有证书 | 出未签名包，日志明确写「不能提交上架」 |
-| 带 `--key` / `--cert`（或环境变量 `FNPACK_KEY` / `FNPACK_CRT` 指路径） | 先 `fnpack cert import` 再签名，CI 走这条 |
+| 不带签名参数（**默认**） | 一律 `--nosign`，出未签名包（能手动安装，日志写「不能提交上架」）；即使本机已导入证书也不签 |
+| 带 `--sign` | 必须签名，拿不到可用证书就报错退出；构建后复核 `META-INF/` 三件套与每个文件的 sha256 |
+| 带 `--key` / `--cert`（或环境变量 `FNPACK_KEY` / `FNPACK_CRT` 指路径） | 仅在 `--sign` 时生效：先 `fnpack cert import` 再签名，CI 走这条 |
 | Windows 上要求签名 | 直接拒绝并说明原因（见下） |
 
 ```bash
-# 本机（Linux/macOS）：导入一次，之后 build 自动签名
+# 本机（Linux/macOS）默认出未签名包，不需要证书
+python build.py --arch amd64
+
+# 要签名包：导入一次证书，再显式加 --sign
 fnpack cert import -key developer.key -crt developer.crt
 python build.py --arch amd64 --sign
 
@@ -212,7 +214,7 @@ FNPACK_KEY=$PWD/developer.key FNPACK_CRT=$PWD/developer.crt \
   python build.py --arch amd64 --sign
 ```
 
-> **签名包建议通过 Linux CI 构建。** 签名覆盖包内每个文件的 sha256；Windows 上 fnpack 对文件权限的处理与 Linux 不同，因此 Windows 本地构建固定出未签名包。要签名包请走 CI 或 WSL（命令完全一致）。`FNPACK_ALLOW_WINDOWS_SIGN=1` 只是验证签名链路的逃生舱，
+> **签名包只能在 Linux/macOS 上构建**（建议走 Linux CI）。签名覆盖包内每个文件的 sha256；Windows 上 fnpack 对文件权限的处理与 Linux 不同，因此 Windows 本地构建固定出未签名包。要签名包请走 CI 或 WSL（命令完全一致）。`FNPACK_ALLOW_WINDOWS_SIGN=1` 只是验证签名链路的逃生舱，
 > 产物别安装、别提交。
 
 ### 在 GitHub 上启用签名（一次配置）
@@ -233,8 +235,9 @@ FNPACK_KEY=$PWD/developer.key FNPACK_CRT=$PWD/developer.crt \
    再交给 `build.py --sign`，产物带 `META-INF/signature.json` / `checksums.json` / `developer.crt`。
    **证书不要放进 `actions/cache`**：cache 作用域比 secrets 宽，公开仓库里等于泄露私钥，而且不可撤销。
 
-3. 缺 secret 时的行为分两种：推 `v*` tag 的**发布构建直接失败**（应用中心不收未签名包，不能发一个
-   没法上架的 Release）；手动 `workflow_dispatch` 才允许退化成未签名包并打 `::warning::`，用于本地验证。
+3. **默认不签名**：没有这两个 secret 时，无论推 `v*` tag 还是手动 `workflow_dispatch`，workflow 都
+   只打 `::warning::` 然后出未签名包（能手动安装，不能提交应用中心上架）。要让 CI 出签名包，
+   配好上面两个 secret 即可，workflow 会自动加 `--sign`。
 
 4. 验证一次：Actions → Build and Release → **Run workflow**（选 amd64 即可），日志里应能看到
    `==> 导入开发者证书（fnpack cert import）`、`==> 签名检查: META-INF 三件套齐全`、
@@ -251,7 +254,7 @@ FNPACK_KEY=$PWD/developer.key FNPACK_CRT=$PWD/developer.crt \
 | `.github/workflows/check-upstream.yml` | 检查上游新版本 → 改 pin/manifest → 提交 → 打 tag → 派发构建 | 每周二 11:23（北京时间）或手动 |
 | `.github/workflows/build-and-release.yml` | 分架构（`amd64` / `arm64`）打包并创建 Release | 上面派发、push `v*` tag、手动 |
 
-产物命名 `moviepilot-<version>-<arch>.fpk`。构建后校验包内不含 `app/python`、包含 `requirements.lock.txt`，并核对包内 `manifest` 的 `platform` 与架构一致（`amd64` → `x86`、`arm64` → `arm`），并在配了 `FNPACK_KEY` / `FNPACK_CRT` 时确认产物带 `META-INF/` 签名（`build.py` 与 workflow 各验一次）。没有这两个 secret 时产物是未签名包，workflow 会打 `::warning::` 提示不能提交上架。
+产物命名 `moviepilot-<version>-<arch>.fpk`。构建后校验包内不含 `app/python`、包含 `requirements.lock.txt`，并核对包内 `manifest` 的 `platform` 与架构一致（`amd64` → `x86`、`arm64` → `arm`）。CI 默认不签名：没配 `FNPACK_KEY` / `FNPACK_CRT` 时产物是未签名包，workflow 打 `::warning::` 提示不能提交上架；配了才会加 `--sign`，并确认产物带 `META-INF/` 签名（`build.py` 与 workflow 各验一次）。
 
 > 本仓库约定：用内置 `GITHUB_TOKEN` 推的 tag **不会触发其它 workflow**，所以「改完 pin 打 tag」后由 `check-upstream.yml` 显式 `workflow_dispatch` 派发构建，而不是等 tag 触发。
 

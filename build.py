@@ -28,7 +28,7 @@ MoviePilot fnOS 应用 跨平台构建脚本（推荐，Windows / Linux / macOS 
   python build.py --arch arm64
                                    # 目标架构；Python 运行时由 fnOS 提供
   python build.py --sign           # 必须签名（没有可用证书就报错退出）
-  python build.py --nosign         # 不签名（仅本地调试，官方不接受上架）
+  python build.py --nosign         # 不签名（默认行为；仅本地调试，官方不接受上架）
   python build.py --sign --key D:\\signing\\developer.key --cert D:\\signing\\developer.crt
                                    # 用指定证书签名；也可用环境变量 FNPACK_KEY /
                                    # FNPACK_CRT 传路径（CI 即如此），或先
@@ -80,10 +80,11 @@ FE_DIR = BUILD_DIR / "frontend"               # 前端 dist
 PYTHON_DIR = BUILD_DIR / "python"             # 旧版兼容缓存，不再进入新包
 VERSION_FILE = BUILD_DIR / "versions.json"
 
-# fnpack 版本（官方下载站）。1.3.3 起打包默认要用开发者证书签名（没证书直接失败），
-# 1.3.4 是当前版本。本脚本两种产物都支持，签名与否由 resolve_signing() 决定：
-#   - 导入过开发者证书（fnpack cert import）→ 默认签名（上架应用中心必须）；
-#   - 没证书 → 退回 --nosign 出未签名包（只能手动安装，应用中心拒收）。
+# fnpack 版本（官方下载站）。1.3.3 起 fnpack 自身在签名参数缺省会直接失败，
+# 1.3.4 是当前版本。本脚本默认**不签名**（始终显式传 --nosign），只有带 `--sign`
+# 时才要求开发者证书并签名：
+#   - 不带签名参数 → 未签名包（只能手动安装，应用中心拒收）；
+#   - 带 `--sign` → 必须拿到可用证书，否则报错退出（上架应用中心必须用签名包）。
 # 签名包为什么只能在 Linux/macOS 上出：签名覆盖包内每个文件的 sha256，签完再改
 # 归档就作废；而 fnpack 在 Windows 上把文件写成 0666，自带运行时 bin/python3 因此
 # 没有可执行位，装到 NAS 上 cmd/lib.sh 的 [ -x ] 探测会失败。详见 resolve_signing。
@@ -1460,9 +1461,9 @@ def resolve_signing(fnpack_bin, mode="auto", key_arg=None, cert_arg=None):
     """决定这次打包签不签名，返回 dict(args, signed, reason, cert)。
 
     mode:
-      auto   -- 有可用证书就签（默认）；没有就退回 --nosign 并说明原因
+      auto   -- 有可用证书就签；没有就退回 --nosign 并说明原因（旧行为，仅兼容保留）
       sign   -- 必须签，否则报错退出（发布前用它，避免"以为签了其实没签"）
-      nosign -- 明确不签，仅本地调试用
+      nosign -- 不签名（build.py 的默认值，只有显式 --sign 才签）
     key_arg/cert_arg 缺省时读环境变量 FNPACK_KEY / FNPACK_CRT（CI 把 secrets
     写成临时文件后指过来）；给了就先导入本机证书库，再用它签名。
     """
@@ -1721,7 +1722,7 @@ def main():
                                  "提交应用中心上架必须用签名包，发布前建议显式加上")
     sign_group.add_argument("--nosign", dest="signing", action="store_const", const="nosign",
                             help="不签名，仅本地调试；官方明确 --nosign 包不能提交上架")
-    parser.set_defaults(signing="auto")
+    parser.set_defaults(signing="nosign")
     parser.add_argument("--key", default=None, metavar="PATH",
                         help="开发者私钥路径（缺省读环境变量 FNPACK_KEY）。"
                              "不给时用本机 fnpack cert import 已导入的证书")

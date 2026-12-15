@@ -82,23 +82,18 @@ jobs:
           echo "tag 与 manifest 版本一致: v${APP_VERSION}"
 
       - name: Prepare developer certificate (signing)
-        # 上架应用中心必须提交用当前开发者证书签名的 .fpk（官方口径：--nosign 包只能
-        # 本地调试，开发者中心不收）。证书只能由使用它的 job 现场从 Secrets 取：
-        # Secrets 作用域比 actions/cache 窄得多，把私钥放进 cache 在公开仓库里等于泄露，
-        # 而且 cache 不可撤销。这里写到 $RUNNER_TEMP，job 结束随 runner 销毁。
+        # 默认不签名：Secrets 里有 FNPACK_KEY / FNPACK_CRT 才加 --sign，缺了就打
+        # ::warning:: 出未签名包（tag 构建也一样，先保证流程能跑通；未签名包只能
+        # 手动安装，不能提交应用中心上架）。
+        # 证书只能由使用它的 job 现场从 Secrets 取：Secrets 作用域比 actions/cache
+        # 窄得多，把私钥放进 cache 在公开仓库里等于泄露，而且 cache 不可撤销。这里
+        # 写到 $RUNNER_TEMP，job 结束随 runner 销毁。
         env:
           FNPACK_KEY_PEM: ${{ secrets.FNPACK_KEY }}
           FNPACK_CRT_PEM: ${{ secrets.FNPACK_CRT }}
         run: |
           if [ -z "$FNPACK_KEY_PEM" ] || [ -z "$FNPACK_CRT_PEM" ]; then
-            # 发布构建（推 v* tag）必须带签名：应用中心不收 --nosign 包，缺证书时
-            # 失败要发生在打包之前，而不是发完 Release 才发现上架材料没法用。
-            # 手动 workflow_dispatch 常用于本地验证，允许退回未签名包并告警。
-            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-              echo "::error::发布构建（$GITHUB_REF）必须带开发者证书签名，但仓库 Secrets 里没有 FNPACK_KEY / FNPACK_CRT。请先配置这两个 secret，或用 workflow_dispatch 手动构建未签名包做验证。"
-              exit 1
-            fi
-            echo "::warning::未配置 FNPACK_KEY / FNPACK_CRT，本次产物不带签名：能手动安装，不能提交应用中心上架"
+            echo "::warning::未配置 FNPACK_KEY / FNPACK_CRT，本次按默认不签名构建：能手动安装，不能提交应用中心上架"
             echo "SIGNED_PACKAGE=0" >> "$GITHUB_ENV"
             exit 0
           fi

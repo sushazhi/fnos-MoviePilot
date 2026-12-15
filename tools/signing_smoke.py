@@ -370,9 +370,11 @@ def contract_checks():
           "META-INF/signature.json" in wf and "Verify signature inside .fpk" in wf)
     check("D13 缺证书时打 warning，不静默产出未签名包",
           "::warning::" in wf and "不能提交应用中心上架" in wf)
-    check("D14 发布构建（推 v* tag）缺证书直接失败，不产出未签名 Release",
-          'refs/tags/v*' in wf and "::error::" in wf
-          and wf.index('refs/tags/v*') < wf.index("SIGNED_PACKAGE=0"))
+    # 默认不签名：缺 secret 时 tag 构建也继续（只告警），不再因为"证书没配"直接失败。
+    check("D14 缺证书时默认不签名，tag 构建也不失败",
+          "发布构建（$GITHUB_REF）必须带开发者证书签名" not in wf
+          and "::warning::未配置 FNPACK_KEY" in wf
+          and "SIGNED_PACKAGE=0" in wf)
 
     doc = read(README)
     check("D15 README 写明签名包只能在 Linux/macOS 构建",
