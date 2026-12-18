@@ -4,8 +4,11 @@ name: Build and Release MoviePilot for fnOS
 #   push tags      —— 唯一的"构建并发布"入口。分支推送不触发：单架构要跑十几分钟、
 #                     产物包含 Python 依赖清单但不再自带 Python 运行时，每次提交都跑纯属浪费配额。
 #   workflow_dispatch —— 手动跑，只构建不发布（release job 有 tag 守卫）。
-#                     也是 check-upstream.yml 的派发入口（定时任务用 GITHUB_TOKEN 推的
-#                     tag 不会触发本 workflow，见 check-upstream.yml 文件头）。
+#                     也是 check-upstream.yml 的派发入口：自动检查上游后派发时传
+#                     upstream_sync=true，Release 正文只写「同步上游 vX.Y.Z」；
+#                     手动传 ref=tag 触发的则照常读 manifest 的 changelog。
+#                     （定时任务用 GITHUB_TOKEN 推的 tag 不会触发本 workflow，
+#                     见 check-upstream.yml 文件头）。
 # 日常的静态校验（Python/Shell/Node 语法、manifest 版本一致性）本地跑 tools/*_smoke.py
 # 即可，秒级返回；原先的 lint.yml 已删除（见 README §GitHub Actions）。
 # 这里刻意不挂 pull_request：两架构的完整打包代价太高，不值得为每次 PR 拉起。
@@ -13,6 +16,11 @@ on:
   push:
     tags: [ 'v*' ]
   workflow_dispatch:
+    inputs:
+      upstream_sync:
+        description: '由 check-upstream.yml 自动派发（同步上游新版本）；Release 正文只写一句同步说明'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -227,8 +235,22 @@ jobs:
           echo "APP_VERSION=${APP_VERSION}" >> $GITHUB_ENV
 
       - name: Publish Release with Changelog
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          UPSTREAM_SYNC: ${{ inputs.upstream_sync }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # Release 正文按触发来源区分：
+          #   - check-upstream.yml 检查到上游有更新后自动派发（upstream_sync=true）：
+          #     这次发布就是同步上游版本，只写一句「同步上游 vX.Y.Z」，不贴整段 changelog；
+          #   - 手动推送 tag（或手动派发未勾选 upstream_sync）：读 manifest 的 changelog。
+          # 只认 workflow_dispatch 上的显式标记：tag 事件没有 inputs，避免把普通
+          # tag 推送误判成自动同步。
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$UPSTREAM_SYNC" = "true" ]; then
+            CHANGELOG="同步上游 v${APP_VERSION}"
+            echo "自动派发（同步上游）→ Release 正文只写：${CHANGELOG}"
+          else
           # Release 正文只保留**第一条版本条目**的「版本号 + 第 1 条（本次更新内容）」。
           # 第 2、3 条（上游零改动 / 自带运行时离线安装）与第 4 条（自动生成说明）都是
           # 本仓库恒定的打包口径，不是「这个版本变了什么」，放在 Release notes 里是噪音。
@@ -253,7 +275,8 @@ jobs:
             printf '%s\n' "$ENTRY"
             exit 1
           fi
-          echo "----- Release notes -----"
+          echo "----- Release notes (manifest changelog) -----"
+          fi
           printf '%s\n' "$CHANGELOG"
           echo "-------------------------"
           TAG="${{ github.ref_name }}"
@@ -266,5 +289,3 @@ jobs:
             artifacts/MoviePilot-amd64-fpk/*.sha256sum \
             --title "$TAG" \
             --notes "$CHANGELOG"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

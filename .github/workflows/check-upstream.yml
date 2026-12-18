@@ -14,7 +14,8 @@ name: Check upstream and release
 # 规则之外。于是分工变成：
 #
 #   check-upstream.yml    : 定时检查 → 改文件 → 提交 → 打 tag → **派发**构建
-#   build-and-release.yml : 被派发后照常构建 → 建 Release（**一行都不用改**）
+#   build-and-release.yml : 被派发后照常构建 → 建 Release（派发时带 upstream_sync=true，
+#                           Release 正文只写「同步上游 vX.Y.Z」，不读 manifest changelog）
 #
 # 这样「怎么构建」仍然只有一份定义。把检查逻辑塞进 build-and-release.yml 也能做，
 # 但要在那边加「条件跳过的 job + always() 守卫 + 下游改用新 commit 检出 + 改 Release
@@ -188,8 +189,8 @@ jobs:
             fi
             echo "tag ${TAG} 存在但 Release 缺失 —— 补一次构建（自愈）"
           fi
-          echo "派发 build-and-release.yml，ref=${TAG}"
-          gh workflow run build-and-release.yml --repo "$REPO" --ref "$TAG"
+          echo "派发 build-and-release.yml，ref=${TAG}（upstream_sync=true：Release 正文只写「同步上游 v${TAG}」）"
+          gh workflow run build-and-release.yml --repo "$REPO" --ref "$TAG" -f upstream_sync=true
           # 确认真的开跑了：派发失败时上面的命令会非零退出，但「命令成功、运行却
           # 没建起来」这种情况也要看得见，所以列一次最近的运行。
           sleep 10

@@ -323,6 +323,19 @@ def main():
           all(";" not in line for line in pkg))
 
     print()
+    print("== M. CI 触发来源决定 Release 正文 ==")
+    wf = (ROOT / ".github" / "workflows" / "build-and-release.yml").read_text(encoding="utf-8")
+    cu = (ROOT / ".github" / "workflows" / "check-upstream.yml").read_text(encoding="utf-8")
+    check("M1 workflow_dispatch 声明 upstream_sync 输入（默认 false）",
+          "upstream_sync:" in wf and "default: false" in wf)
+    check("M2 自动派发只写「同步上游 v<APP_VERSION>」",
+          'CHANGELOG="同步上游 v${APP_VERSION}"' in wf)
+    check("M3 手动推 tag 仍读 manifest changelog",
+          'RAW=$(grep "^changelog" manifest' in wf)
+    check("M4 check-upstream 派发时传 upstream_sync=true",
+          "-f upstream_sync=true" in cu)
+
+    print()
     if FAILS:
         print(f"{len(FAILS)} 项失败: {', '.join(FAILS)}")
         return 1

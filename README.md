@@ -197,7 +197,7 @@ python build.py --skip-mp / --skip-fe # 跳过下载后端 / 前端
 - **版本号 = 上游 tag**（去前导 `v`）：上游 `v3.0.10-1` → 应用版本 `3.0.10-1`，git tag 同名
 - **包内 `platform` 随架构填写**：`--arch amd64` 的包写 `platform = x86`、`--arch arm64` 写 `platform = arm`（只改 `.local-build/pkg` 里的副本，仓库 `manifest` 保持 `all` 不变）。资源包内含按架构区分的原生扩展，一份包实际只支持一种架构；声明 `all` 会让审核侧误以为一份包同时兼容 x86/arm，所以 CI 还会解包核对这一行与 matrix 架构一致
 - **fnpack 钉在 1.3.4**（`build.py` 的 `FNPACK_VERSION`，缓存二进制会自动校验版本并重下）。1.3.3 起上架必须用开发者证书签名，`build.py` 按「有没有可用证书」自动决定签名还是 `--nosign`（详见下面的「签名打包」）
-- **manifest 的 `changelog` 只保留当前版本一条**，每次跟进整条替换；Release 正文只取「版本号 + 第 1 条」
+- **manifest 的 `changelog` 只保留当前版本一条**，每次跟进整条替换；Release 正文按触发来源区分：手动推送 tag 的取「版本号 + 第 1 条」，由 `check-upstream.yml` 检查上游有更新后自动派发的只写「同步上游 vX.Y.Z」
 - 打 tag 前须先同步 `manifest` 的 `version`，CI 会校验二者一致，不一致直接失败
 
 ### 签名打包（提交应用中心上架必需）
