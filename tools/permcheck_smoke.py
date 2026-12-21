@@ -118,6 +118,11 @@ def main():
     check("D7 预检脚本随 app/bin 打包（构建会复制 app 目录）",
           "app/bin" in (ROOT / "build.py").read_text(encoding="utf-8")
           or SCRIPT.exists())
+    wizard_install = (ROOT / "wizard" / "install").read_text(encoding="utf-8")
+    check("D8 安装向导带权限提醒 tips 及完整补授权步骤",
+          '"type": "tips"' in wizard_install
+          and "应用到子文件夹和文件" in wizard_install
+          and "详细信息" in wizard_install)
 
     print()
     if FAILS:
