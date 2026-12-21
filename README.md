@@ -152,6 +152,7 @@ cd /var/apps/moviepilot/target
 ./cmd/main resources       # 立即同步站点资源（认证扩展 + 站点索引）
 ./cmd/main rollback        # 回滚到更新前的版本（备份在 <应用目录>/.mp-backup/）
 ./cmd/main repair          # 修复站点资源与插件源码（模块错位/缺失、插件显示「插件文件缺失」时，纯本地、无网络）
+./cmd/main check-perms     # 以应用用户身份只读检查已配置的下载/媒体库目录权限
 ```
 
 > `repair` 是离线自愈（按当前源码结构重新对位资源文件、把插件源码对位到数据目录）；`resources` 是在线升级（比对版本并下载）。启动路径三个都跑：先 `repair`（资源）再 `resources`，最后 `repair_plugins`。
@@ -282,6 +283,7 @@ python tools/system_python_smoke.py  # 系统 Python 3.14 + 独立 venv 契约
 python tools/platform_smoke.py    # 包内 manifest platform 按架构填写（含 CI 核对契约）
 python tools/signing_smoke.py     # 开发者证书签名：决策规则、签名包完整性、CI 契约
 python tools/cmd_env_smoke.py     # 需 bash
+python tools/permcheck_smoke.py   # 启动后目录权限预检：只读、fail-open、不阻塞启动
 python tools/polyfill_smoke.py    # 需 node，缺失则 SKIP
 python tools/autologin_smoke.py   # 网关免登录：起真实 node 前端服务 + 网关代理做端到端（需 node）
 ```
@@ -295,6 +297,7 @@ python tools/autologin_smoke.py   # 网关免登录：起真实 node 前端服�
 - 新版引入新依赖时由更新器向独立 venv 增量补装（需联网，走国内镜像）
 - 站点资源同步只替换认证扩展与站点索引两个文件，不动 `site-packages`
 - 默认 SQLite；需 PostgreSQL 时在 `app.env` 设 `DB_TYPE=postgresql` 并自行安装 PostgreSQL
+- **fnOS 应用中心「可访问文件」不递归已有子目录**：fnOS 只给被授权目录本身写 `system.trim_acl`，不会给已存在子目录补条目；授权父目录后选择器又会把子目录置灰，导致子目录无法单独添加。这是 fnOS 平台行为，应用进程无权修改用户目录 ACL。MoviePilot 启动成功后会在后台做一次只读权限预检（日志关键字 `[perm-check]`，超时 8 秒、失败不影响启动）；手动可执行 `./cmd/main check-perms`。修复需在「文件管理 > 目标目录 > 详细信息 > 权限」中给应用补授权（应用到子文件夹），或移除父目录授权后单独授权该子目录
 - 应用中心装包升级的耗时主要来自 fnOS 解压 fpk 本身，瓶颈是**文件数**而非体积，只能在构建期优化
 
 ## 致谢与许可

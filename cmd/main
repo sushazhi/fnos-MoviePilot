@@ -74,6 +74,7 @@ GATEWAY_SOCK="${TRIM_APPDEST}/${APP_NAME}.sock"
 MP_UPDATER="${BIN_DIR}/mp_updater.py"
 MP_RESOURCES="${BIN_DIR}/mp_resources.py"
 MP_PLUGINS="${BIN_DIR}/mp_plugins.py"
+MP_PERMCHECK="${BIN_DIR}/mp_permcheck.py"
 UPDATE_LOG="${TRIM_PKGVAR}/update.log"
 # 更新器 stdout/stderr 的落点。**不要**直接写 UPDATE_LOG：mp_updater.py 自己会写
 # 那个文件（MP_UPDATE_LOG），两边都写会让每一行重复两遍（实测）。这里改写到临时
@@ -279,6 +280,62 @@ run_updater_bg() {
 }
 
 # ---------------------------------------------------------------------------
+# 启动后目录权限预检（只读、后台、fail-open）
+#
+# 背景：fnOS 应用中心「可访问文件」只给授权目录本身写 system.trim_acl，不会
+# 递归给已存在子目录补条目。MoviePilot 以专用用户运行时，子目录缺权限会让
+# 整理/入库在任务日志里只留一行 EACCES，用户很难发现。这里在应用启动成功后
+# 起一个带硬超时的后台进程检查已配置的目录，只写日志，绝不影响启动返回码。
+#
+# 放在 start_app 成功之后，且调用时带 `|| true` 兜底、内部固定 exit 0：
+#   * 不占用启动关键路径，卡住的挂载由 timeout 杀掉；
+#   * 不写 TRIM_TEMP_LOGFILE（那是应用中心展示“启动失败原因”的通道）；
+#   * 若当前是 root，脚本会跳过（CAP_DAC_OVERRIDE 会让 os.access 误报可写）。
+# ---------------------------------------------------------------------------
+PERMCHECK_TIMEOUT="${MP_PERMCHECK_TIMEOUT:-8}"
+run_permcheck_bg() {
+    [ -f "$MP_PERMCHECK" ] || return 0
+    local py="$APP_PYTHON"
+    [ -x "$py" ] || py="$(command -v python3 2>/dev/null || true)"
+    [ -n "$py" ] || return 0
+    local wrap=""
+    command -v setsid >/dev/null 2>&1 && wrap="setsid"
+    local app_user=""
+    if command -v mp_app_user >/dev/null 2>&1; then
+        app_user="$(mp_app_user 2>/dev/null || true)"
+    fi
+    (
+        export CONFIG_DIR MP_PERM_CHECK_PATHS="${MP_PERM_CHECK_PATHS:-}"
+        export MP_APP_USER="$app_user"
+        local rc=0
+        local -a cmd=()
+        if [ "$(id -u)" = "0" ] && [ -n "$app_user" ] \
+                && command -v runuser >/dev/null 2>&1; then
+            cmd=(runuser -u "$app_user" -- env \
+                CONFIG_DIR="$CONFIG_DIR" \
+                MP_PERM_CHECK_PATHS="${MP_PERM_CHECK_PATHS:-}" \
+                MP_APP_USER="$app_user" \
+                "$py" "$MP_PERMCHECK")
+        else
+            cmd=("$py" "$MP_PERMCHECK")
+        fi
+        if command -v timeout >/dev/null 2>&1; then
+            $wrap timeout "$PERMCHECK_TIMEOUT" "${cmd[@]}"
+            rc=$?
+        else
+            $wrap "${cmd[@]}"
+            rc=$?
+        fi
+        if [ "$rc" = "124" ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S') - [perm-check] 权限预检超时（${PERMCHECK_TIMEOUT}s），已忽略，不影响应用运行"
+        fi
+        exit 0
+    ) >> "$LOG_FILE" 2>&1 &
+    disown 2>/dev/null || true
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # 站点资源自愈：sites 扩展在独立仓库，且其目录随上游重构搬过家
 # （app/helper → ... → app/application/site）。老包 + 自更新到新版代码的组合
 # 会出现"资源留在旧目录、新代码找不到"而起不来。这里在启动前按当前源码结构
@@ -449,6 +506,8 @@ start)
     repair_plugins
     start_app || exit 1
     log "=== started ==="
+    # 启动成功后做一次只读目录权限预检（后台、带超时、fail-open；不参与启动返回码）
+    run_permcheck_bg || true
     # 应用已经起来了，接下来才需要联网：查版本 + 下载下一个包。失败只记日志，
     # 不影响正在运行的服务（下载产物落在 CONFIG_DIR/update-staging，下次启动装）。
     if [ "${SKIP_STARTUP_UPDATE}" != "1" ]; then
@@ -550,6 +609,25 @@ stop)
     log "=== stopped ==="
     exit 0
     ;;
+check-perms)
+    # 手动诊断：以应用用户身份只读检查已配置目录；也可传入指定路径覆盖
+    shift 2>/dev/null || true
+    [ -f "$MP_PERMCHECK" ] || { echo "缺少权限预检脚本: ${MP_PERMCHECK}"; exit 1; }
+    local_perm_py="$APP_PYTHON"
+    [ -x "$local_perm_py" ] || local_perm_py="$(command -v python3 2>/dev/null || true)"
+    [ -n "$local_perm_py" ] || { echo "未找到可用的 Python 运行时"; exit 1; }
+    perm_user=""
+    if command -v mp_app_user >/dev/null 2>&1; then
+        perm_user="$(mp_app_user 2>/dev/null || true)"
+    fi
+    if [ "$(id -u)" = "0" ] && [ -n "$perm_user" ] && command -v runuser >/dev/null 2>&1; then
+        exec runuser -u "$perm_user" -- env \
+            CONFIG_DIR="$CONFIG_DIR" MP_APP_USER="$perm_user" \
+            "${local_perm_py}" "$MP_PERMCHECK" "$@"
+    fi
+    exec env CONFIG_DIR="$CONFIG_DIR" MP_APP_USER="$perm_user" \
+        "${local_perm_py}" "$MP_PERMCHECK" "$@"
+    ;;
 restart)
     "$0" stop
     sleep 2
@@ -562,7 +640,7 @@ status)
     exit 3
     ;;
 *)
-    echo "Usage: $0 {start|stop|restart|status|update|update-check|resources|rollback|repair}" > "$TRIM_TEMP_LOGFILE"
+    echo "Usage: $0 {start|stop|restart|status|update|update-check|resources|rollback|repair|check-perms}" > "$TRIM_TEMP_LOGFILE"
     exit 1
     ;;
 esac
