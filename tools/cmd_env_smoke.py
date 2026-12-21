@@ -344,6 +344,13 @@ def contract_checks() -> None:
     # M. run_updater 必须把 rc=11 当成功（不补 stdio、不打印"未完成"）。
     check("M. run_updater 把 11 视为成功退出码",
           '[ "$rc" != "11" ]' in main and '11)  log "==> 已更新站点资源' in main)
+    # M2. 后台守卫必须按任务种类区分：--stage 与 --resources 会同时启动，
+    #     共用 `pgrep --stage` 守卫会把刚开始的 --resources 误判成"已有下载在进行"
+    #     而跳过（实测 2026-12-21：重启只更新主程序，站点资源从未同步）。
+    check("M2. run_updater_bg 的后台守卫按 --stage / --resources 区分",
+          'local bg_flag="--stage"' in main
+          and 'bg_flag="--resources"' in main
+          and 'pgrep -f "${MP_UPDATER} .*${bg_flag}"' in main)
     # P. 两段式自更新：启动前只装本地暂存包（不联网），应用起来之后才后台下载。
     #    顺序是契约 —— 反过来就又变成"重启等下载"，正是这次要修的问题。
     _i_apply = main.find("--apply-staged")

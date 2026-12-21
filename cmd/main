@@ -236,8 +236,15 @@ run_updater_bg() {
     mkdir -p "${MP_TMP}" 2>/dev/null || true
     # 连点重启会各起一个后台下载：它们抢同一个 staging 目录，虽然更新器内部有
     # flock 兜着，但没必要让第二个进程白跑一遍探测。按本应用的绝对路径匹配。
-    if pgrep -f "${MP_UPDATER} .*--stage" >/dev/null 2>&1; then
-        log "==> 后台更新下载已在进行，跳过本次"
+    # 只拦"同一种后台任务"：--stage 下载与 --resources 资源同步互不冲突，原先
+    # 两条共用一个 pgrep --stage 守卫，导致启动时 --resources 总被刚启动的
+    # --stage 进程挡掉（重启只更新主程序、站点资源永远不更新）。
+    local bg_flag="--stage"
+    case " $* " in
+        *" --resources "*) bg_flag="--resources" ;;
+    esac
+    if pgrep -f "${MP_UPDATER} .*${bg_flag}" >/dev/null 2>&1; then
+        log "==> 后台更新任务（${bg_flag}）已在进行，跳过本次"
         return 0
     fi
     local bg_log="${MP_TMP}/${APP_NAME}-updater-bg.log"
