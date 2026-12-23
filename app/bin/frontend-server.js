@@ -370,7 +370,12 @@ class AutoLoginSession {
       return [this.payload, this.cookie];
     }
     if (!force && now < this.nextTry) {
-      return [{ available: false, reason: "backoff" }, ""];
+      // 冷启动期的临时失败（连不上后端 / 5xx）不能直接回退避：否则用户在应用刚
+      // 重启的几十秒里打开页面，拿到的是 available=false，页面只能停在登录页。
+      // 留给页面脚本重试，同时这里的单飞（inflight）保证不会并发打登录接口。
+      if (!AutoLoginSession.TRANSIENT.has(this.lastStatus)) {
+        return [{ available: false, reason: "backoff" }, ""];
+      }
     }
     if (this.inflight) {
       // 首屏多个标签页/预热撞车：等同一个在飞的登录，不要再打一遍
@@ -428,39 +433,55 @@ const AUTOLOGIN_NO_CACHE = "no-cache, no-store, must-revalidate";
  * 页面头部注入的引导脚本。
  *
  * 关键点：
- *   * 已有登录态绝不覆盖 —— 用户手动登录/登出、换账号都不受干扰；
+ *   * 已有未过期的登录态绝不覆盖 —— 用户手动登录/换账号都不受干扰；
+ *   * 已过期的旧令牌不能算“已登录”（否则脚本直接退出，页面随后 401 回登录页）；
  *   * 凭据现取现用，脚本本身不含令牌与密码；
  *   * 端点地址按"网关前缀 + 根路径"两个候选依次试：走统一网关时是
  *     `/app/<app>/__mp/autologin.json`，直连端口时是 `/__mp/autologin.json`，
  *     这样两条访问路径用同一份注入逻辑；
  *   * 只有真正写进 localStorage 才 reload（写失败就不 reload，避免死循环）；
- *     每个标签页会话最多尝试一次，登出后不会被立刻拽回去。
+ *   * 「尝试过」标记必须在拿到确定结果之后才落：后端冷启动 / 退避 / in_progress
+ *     都是临时状态，此时若提前把标记写进 sessionStorage，整个标签页会话（含 fnOS
+ *     桌面的 iframe，它和桌面共享同源 sessionStorage）都会卡在登录页、刷新也没用。
+ *     临时失败改为自动重试（2s 间隔，最多约 90s）；只有成功写入或明确不可用
+ *     （密码不对/需要二次验证/开关关闭）才在短时间内不再自动登录，给登出后的刷新
+ *     留一个出口。
  */
 function buildAutologinScript(base) {
   const candidates = [base + AUTOLOGIN_ENDPOINT];
   if (base) candidates.push(AUTOLOGIN_ENDPOINT);
   return "<script>/* " + AUTOLOGIN_JS_MARK + " */" +
-    "(function(){var E=" + JSON.stringify(candidates) + ",K=\"mp_autologin_tried\";" +
+    "(function(){var E=" + JSON.stringify(candidates) + ",K=\"mp_autologin_at\",T=600000,MAX=45;" +
     "function has(){try{var s=localStorage.getItem(\"auth\");if(!s){return false;}" +
-    "var o=JSON.parse(s);return !!(o&&o.token);}catch(e){return false;}}" +
+    "var o=JSON.parse(s);if(!(o&&o.token)){return false;}" +
+    "try{var p=String(o.token).split(\".\")[1];if(p){" +
+    "p=p.replace(/-/g,\"+\").replace(/_/g,\"/\");while(p.length%4){p+=\"=\";}" +
+    "var e=JSON.parse(atob(p)).exp;" +
+    "if(e&&e*1000<=Date.now()+60000){" +
+    "localStorage.removeItem(\"auth\");localStorage.removeItem(\"user\");return false;}" +
+    "}}catch(x){}return true;}catch(e){return false;}}" +
     "if(has()){return;}" +
-    "try{if(sessionStorage.getItem(K)===\"1\"){return;}sessionStorage.setItem(K,\"1\");}catch(e){}" +
-    "function apply(d){if(!d||d.available!==true||!d.auth||!d.auth.token){return;}" +
+    "try{var k=Number(sessionStorage.getItem(K)||0);if(k&&Date.now()-k<T){return;}}catch(e){}" +
+    "function done(){try{sessionStorage.setItem(K,String(Date.now()));}catch(e){}}" +
+    "function apply(d){if(!d||d.available!==true||!d.auth||!d.auth.token){return false;}" +
     "try{localStorage.setItem(\"auth\",JSON.stringify(d.auth));" +
-    "if(d.user){localStorage.setItem(\"user\",JSON.stringify(d.user));}}catch(e){return;}" +
-    "try{location.reload();}catch(e){}}" +
-    "var i=0;" +
-    "function next(){if(i>=E.length){return;}var u=E[i++];" +
+    "if(d.user){localStorage.setItem(\"user\",JSON.stringify(d.user));}}catch(e){return false;}" +
+    "done();try{location.reload();}catch(e){}return true;}" +
+    "var i=0,n=0;" +
+    "function retry(){if(n++>=MAX){return;}setTimeout(start,2000);}" +
+    "function start(){i=0;next();}" +
+    "function next(){if(i>=E.length){retry();return;}var u=E[i++];" +
     "try{var x=new XMLHttpRequest();" +
     "x.open(\"GET\",u+(u.indexOf(\"?\")<0?\"?\":\"&\")+\"t=\"+Date.now(),true);" +
     "x.withCredentials=true;x.timeout=15000;" +
     "x.onload=function(){if(x.status!==200){next();return;}" +
     "var d=null;try{d=JSON.parse(x.responseText);}catch(e){d=null;}" +
-    // 服务端明确说"不可用"（available=false）时不再换地址试，避免无谓请求
-    "if(d&&d.available===true){apply(d);}};" +
+    "if(d&&d.available===true){if(apply(d)){return;}}" +
+    "if(d&&(d.reason===\"login_failed\"||d.reason===\"disabled\")){done();return;}" +
+    "next();};" +
     "x.onerror=function(){next();};x.ontimeout=function(){next();};x.send();" +
     "}catch(e){next();}}" +
-    "next();})();</script>";
+    "start();})();</script>";
 }
 
 /**
