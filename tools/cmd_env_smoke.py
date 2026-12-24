@@ -344,6 +344,10 @@ def contract_checks() -> None:
     # M. run_updater 必须把 rc=11 当成功（不补 stdio、不打印"未完成"）。
     check("M. run_updater 把 11 视为成功退出码",
           '[ "$rc" != "11" ]' in main and '11)  log "==> 已更新站点资源' in main)
+    # run_updater_bg 跑 --resources 时成功退出码同样是 11（EXIT_RESOURCE_UPDATED）；
+    # 漏掉 11) 分支会把成功的资源同步误报成"后台下载未完成（rc=11）"（2026-12-24 实测）。
+    check("M. run_updater_bg 把资源更新成功码 11 视为成功",
+          '11)  log "==> 后台资源同步完成' in main)
     # M2. 后台守卫必须按任务种类区分：--stage 与 --resources 会同时启动，
     #     共用 `pgrep --stage` 守卫会把刚开始的 --resources 误判成"已有下载在进行"
     #     而跳过（实测 2026-12-21：重启只更新主程序，站点资源从未同步）。

@@ -98,6 +98,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import copy
 import hashlib
 import html
 import json
@@ -549,26 +550,81 @@ def version_key(version: str) -> tuple:
             _PRE_RANK.get(pre, -3), num, rebuild)
 
 
+class _StateDict(dict):
+    """带加载快照的状态字典：save_state 只合并本进程改动过的键。"""
+
+    _base: dict = {}
+
+
+def _wrap_state(data: dict) -> _StateDict:
+    st = _StateDict(data if isinstance(data, dict) else {})
+    # 必须深拷贝：failures / resource_versions 等嵌套 dict 会被调用方原地改键
+    # （failures[key] = ...），浅拷贝会让 _base 跟着一起变，差量比较漏掉这些修改。
+    st._base = copy.deepcopy(dict(st))
+    return st
+
+
 def load_state(cfg: Config) -> dict:
     if not cfg.state_file or not cfg.state_file.exists():
-        return {}
+        return _wrap_state({})
     try:
         data = json.loads(cfg.state_file.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        return _wrap_state(data if isinstance(data, dict) else {})
     except (OSError, json.JSONDecodeError):
-        return {}
+        return _wrap_state({})
 
 
 def save_state(cfg: Config, state: dict) -> None:
+    """合并写入状态文件（跨进程加锁 + 原子替换）。
+
+    启动后 `--stage` 与 `--resources` 两个后台任务同时运行，各自在开始时
+    load_state 读到的都是旧快照。若直接整份覆盖，晚完成的 `--resources` 会把
+    早完成的 `--stage` 刚写入的 checked_at / staged / staged_at 回滚成旧值
+    （2026-12-24 真机实测：暂存已完成，mp_update.json 里 checked_at 仍停在几天前、
+    backend_version 停在旧版本），连 tmp 文件名都是同一个还可能互相抢改名。
+    这里在 flock 内重读磁盘最新值，只把本进程加载后**实际改动/删除的键**合并上去
+    （主程序键与 resource_* 键天然不相交，双方改动都能保留）。
+    """
     if not cfg.state_file:
         return
+    lock = None
+    tmp = None
     try:
         cfg.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cfg.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        if fcntl is not None:
+            lock = open(str(cfg.state_file) + ".lock", "a+", encoding="utf-8")
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        fresh = dict(load_state(cfg))
+        base = getattr(state, "_base", None)
+        if base is None:
+            merged = dict(fresh)
+            merged.update(state)
+        else:
+            merged = dict(fresh)
+            for k in base:
+                if k not in state:
+                    merged.pop(k, None)
+            for k, v in state.items():
+                if k not in base or base[k] != v:
+                    merged[k] = v
+        tmp = cfg.state_file.with_name(
+            f"{cfg.state_file.stem}.{os.getpid()}.{id(state):x}.tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(cfg.state_file)
+        tmp = None
+        if isinstance(state, _StateDict):
+            state.clear()
+            state.update(merged)
+            state._base = copy.deepcopy(merged)
     except OSError as e:
         log(f"警告: 写入状态文件失败: {e}")
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _release_lock(lock)
 
 
 # ---------------------------------------------------------------------------
@@ -1864,6 +1920,22 @@ def needed_resource_files() -> list:
 # 可能输出告警。
 _RESOURCE_PROBE = (
     "import json\n"
+    # MoviePilot V3 的 SitesHelper() 会经 SiteOper.list_active 走 app.db.uow 的
+    # 同步事务执行器；独立子进程没有后端 lifespan，不登记就抛
+    # RuntimeError("同步事务执行器尚未配置")，探针永远退回状态文件。
+    # 这里用与 mp_init_superuser.py 相同的组合根三件套登记执行器（引擎惰性创建，
+    # 不会在建表/迁移时碰库；只读查询由 SitesHelper 自己发出）。
+    # 包 try/except：老版本 MoviePilot 没有 app.db.uow，或离线冒烟桩没有这些模块时，
+    # 直接退回旧行为，不能让兼容兜底本身把探针打死。
+    "try:\n"
+    "    from app.db.session import SessionFactory, async_session_scope\n"
+    "    from app.db.uow import configure_transaction_runners\n"
+    "    from app.db.adapters.transaction import TransactionalWriteRunner\n"
+    "    _runner = TransactionalWriteRunner("
+    "sync_session=SessionFactory, async_session=async_session_scope)\n"
+    "    configure_transaction_runners(sync=_runner.sync, async_=_runner.async_)\n"
+    "except Exception:\n"
+    "    pass\n"
     "from app.application.site.sites import SitesHelper\n"
     # 只构造一次：sites 扩展里有 SiteSingleton（进程级单例）机制，
     # `[str(SitesHelper().a), str(SitesHelper().b)]` 这种写法会在一个表达式里
@@ -1914,6 +1986,11 @@ def probe_local_resource_versions(cfg: Config):
     env["MP_SRC"] = str(cfg.mp_src)
     if cfg.config_dir:
         env["CONFIG_DIR"] = str(cfg.config_dir)
+    # DB_TYPE 可能只写在 app.env 而没进环境变量（cmd/main 不 export app.env），
+    # 不补进子进程的话探针进程会按默认 DB 类型连到别的库。
+    db_type = cfg.get("DB_TYPE", "")
+    if db_type:
+        env["DB_TYPE"] = db_type
     try:
         proc = subprocess.run([cfg.python, "-c", _RESOURCE_PROBE],
                               cwd=str(cfg.mp_src), env=env, timeout=60,

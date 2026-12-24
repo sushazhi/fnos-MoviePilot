@@ -1144,6 +1144,55 @@ def scenario_k():
               _res2.versions == ("3.0.4", "3.0.18"),
               f"versions={_res2.versions} reason={_res2.reason!r}")
 
+        # K35 探针必须先登记同步事务执行器：MoviePilot V3 的 SitesHelper() 会调
+        # SiteOper.list_active -> app.db.uow.run_sync_transaction，独立子进程没走
+        # lifespan，不登记就抛 RuntimeError("同步事务执行器尚未配置")（2026-12-24
+        # 真机资源版本探测 rc=1 的真实根因）。这里用桩模块复刻这个硬依赖。
+        _db = _mp / "app" / "db"
+        _ad = _db / "adapters"
+        _ad.mkdir(parents=True, exist_ok=True)
+        for _pkg in (_db, _ad):
+            (_pkg / "__init__.py").write_text("", encoding="utf-8")
+        (_db / "session.py").write_text(
+            "def SessionFactory():\n"
+            "    return object()\n"
+            "def async_session_scope():\n"
+            "    return None\n", encoding="utf-8")
+        (_db / "uow.py").write_text(
+            "_sync = None\n"
+            "def configure_transaction_runners(*, sync, async_):\n"
+            "    global _sync\n"
+            "    _sync = sync\n"
+            "def run_sync_transaction(op):\n"
+            "    if _sync is None:\n"
+            "        raise RuntimeError('同步事务执行器尚未配置')\n"
+            "    return _sync(op)\n", encoding="utf-8")
+        (_ad / "transaction.py").write_text(
+            "class TransactionalWriteRunner:\n"
+            "    def __init__(self, *, sync_session, async_session):\n"
+            "        self._s = sync_session\n"
+            "    def sync(self, op):\n"
+            "        return op(self._s())\n"
+            "    def async_(self, op):\n"
+            "        raise NotImplementedError\n", encoding="utf-8")
+        (_site / "sites.py").write_text(
+            "import os\n"
+            "from app.db.uow import run_sync_transaction\n"
+            "class SitesHelper:\n"
+            "    def __init__(self):\n"
+            "        assert os.environ.get('DB_TYPE') == 'sqlite'\n"
+            "        self.auth_version, self.indexer_version = run_sync_transaction(\n"
+            "            lambda s: ('3.0.11', '3.0.45'))\n", encoding="utf-8")
+        (_pcfg.config_dir / "app.env").write_text("DB_TYPE=sqlite\n", encoding="utf-8")
+        _cfg_db = mod.Config()
+        _cfg_db.mp_src = _mp
+        _cfg_db.config_dir = _pcfg.config_dir
+        _cfg_db.python = sys.executable
+        _res3 = mod.probe_local_resource_versions(_cfg_db)
+        check("K35 探针自动登记事务执行器并透传 DB_TYPE（V3 SitesHelper 不再报未配置）",
+              _res3.versions == ("3.0.11", "3.0.45"),
+              f"versions={_res3.versions} reason={_res3.reason!r} out={_res3.output[-300:]}")
+
         for k, v in _saved.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -1434,6 +1483,55 @@ def scenario_l():
         mod.install_dependencies = real_install
 
 
+def scenario_m():
+    """M 并发后台任务写 mp_update.json 的合并语义（防 stale 快照整份覆盖）。"""
+    print("\n=== 场景 M：并发状态合并（--stage 与 --resources 互不覆盖）===")
+    build_sandbox()
+    cfg = mod.Config()
+    if cfg.state_file.exists():
+        cfg.state_file.unlink()
+    mod.save_state(cfg, {"backend_version": "v3.3.7", "checked_at": 100.0,
+                         "resource_checked_at": 50.0})
+
+    # 模拟 18:37:38 两个后台进程同时 load_state（都读到同一旧快照），
+    # --stage 先完成保存，--resources 晚 26 秒才保存。
+    stage_state = mod.load_state(cfg)
+    res_state = mod.load_state(cfg)
+    stage_state.update({"checked_at": 200.0, "backend_version": "v3.3.8",
+                        "staged": "v3.3.9", "staged_at": 202.0})
+    mod.save_state(cfg, stage_state)
+    res_state.update({"resource_checked_at": 228.0, "resource_last_error": None,
+                      "resource_versions": {"indexer": "3.0.45", "auth": "3.0.11"},
+                      "resource_versions_verified": True})
+    mod.save_state(cfg, res_state)
+    on_disk = json.loads(cfg.state_file.read_text(encoding="utf-8"))
+    check("M1 晚保存的资源状态不覆盖 --stage 刚写入的 checked_at / staged",
+          on_disk.get("checked_at") == 200.0 and on_disk.get("staged") == "v3.3.9"
+          and on_disk.get("staged_at") == 202.0 and on_disk.get("backend_version") == "v3.3.8",
+          str(on_disk))
+    check("M2 主程序状态也不覆盖资源侧刚写入的 resource_*",
+          on_disk.get("resource_checked_at") == 228.0
+          and (on_disk.get("resource_versions") or {}).get("indexer") == "3.0.45",
+          str(on_disk))
+
+    # pop("staged") 这类删除同样不能被别人手里的旧快照复活
+    a = mod.load_state(cfg)
+    b = mod.load_state(cfg)
+    a.pop("staged", None)
+    a.pop("staged_at", None)
+    mod.save_state(cfg, a)
+    b.update({"resource_checked_at": 300.0})
+    mod.save_state(cfg, b)
+    on_disk2 = json.loads(cfg.state_file.read_text(encoding="utf-8"))
+    check("M3 删除 staged 标记不会被并发写入的旧快照复活，且保留对方新字段",
+          "staged" not in on_disk2 and "staged_at" not in on_disk2
+          and on_disk2.get("resource_checked_at") == 300.0,
+          str(on_disk2))
+    check("M4 同一 _StateDict 对象连续保存幂等（无残留差量）",
+          (mod.save_state(cfg, b) is None)
+          and json.loads(cfg.state_file.read_text(encoding="utf-8")) == on_disk2)
+
+
 if __name__ == "__main__":
     mod._real_smoke_test = mod.smoke_test
     scenario_a()
@@ -1455,5 +1553,6 @@ if __name__ == "__main__":
     scenario_j()
     scenario_k()
     scenario_l()
+    scenario_m()
     print("\n" + ("全部通过" if not FAILS else f"失败 {len(FAILS)} 项: {FAILS}"))
     sys.exit(1 if FAILS else 0)
