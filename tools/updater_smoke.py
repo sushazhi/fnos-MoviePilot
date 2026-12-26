@@ -323,7 +323,7 @@ def scenario_g():
     print("\n=== 场景 G：命令行参数契约（与 cmd/main 保持一致）===")
     script = ROOT / "app" / "bin" / "mp_updater.py"
     expected = ["--check", "--rollback", "--force", "--auto", "--resources",
-                "--stage", "--apply-staged"]
+                "--stage", "--apply-staged", "--watch", "--defer-first"]
 
     # 1) 直接解析 argparse 定义，而不真的执行各开关：
     #    --force / --rollback 会真的联网下载或回滚，跑起来既慢又不确定。
@@ -1532,6 +1532,47 @@ def scenario_m():
           and json.loads(cfg.state_file.read_text(encoding="utf-8")) == on_disk2)
 
 
+def scenario_n():
+    """N 后台定时预下载守护：冷却判定、轮询睡眠与“暂存包已就绪”判定。"""
+    print("\n=== 场景 N：后台更新守护（定时预下载）===")
+    _mp, _fe, _cfgdir = build_sandbox()
+    cfg = mod.Config()
+    check("N1 检查冷却期内不检查", not mod._watch_due(1000, 3600, 2000))
+    check("N2 到达检查间隔后检查", mod._watch_due(1000, 3600, 4700))
+    check("N3 从未检查过则立即检查", mod._watch_due(0, 3600, 100))
+    check("N4 首轮延后未到期时不检查", not mod._watch_due(0, 3600, 100, 500))
+    check("N5 首轮延后到期后恢复检查", mod._watch_due(0, 3600, 500, 500))
+    s = mod._watch_sleep_seconds(1000, 1000, 3600, 2000,
+                                 main_active=True, res_active=True)
+    check("N6 距下次检查很久时最多睡一个轮询周期",
+          s == mod.WATCH_POLL_SECONDS, str(s))
+    s = mod._watch_sleep_seconds(1000, 1000, 3600, 4595,
+                                 main_active=True, res_active=True)
+    check("N7 临近检查点按剩余时间睡", s == 5.0, str(s))
+    s = mod._watch_sleep_seconds(1000, 1000, 3600, 9000,
+                                 main_active=False, res_active=False)
+    check("N8 已预下载后只按轮询周期醒来检查存活",
+          s == mod.WATCH_POLL_SECONDS, str(s))
+
+    # 已预下载完成的包必须被识别为就绪，守护不再重复下一遍；
+    # 版本不新或目录残缺则不算就绪，交给下载流程重建。
+    ready = cfg.staging_dir / "v3.0.4"
+    src = ready / "src" / "MoviePilot-3.0.4"
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "version.py").write_text("APP_VERSION = 'v3.0.4'\n", encoding="utf-8")
+    mod.write_staging_manifest(cfg, {
+        "version": "v3.0.4", "root": "v3.0.4",
+        "backend": "src/MoviePilot-3.0.4", "frontend": None,
+    })
+    check("N9 已就绪且新于当前版本的暂存包被识别",
+          mod.staged_package_ready(cfg, "v3.0.3") is not None)
+    check("N10 不新于当前版本的暂存包不算就绪",
+          mod.staged_package_ready(cfg, "v3.0.4") is None)
+    shutil.rmtree(src)
+    check("N11 目录不完整的残缺暂存包不算就绪",
+          mod.staged_package_ready(cfg, "v3.0.3") is None)
+
+
 if __name__ == "__main__":
     mod._real_smoke_test = mod.smoke_test
     scenario_a()
@@ -1554,5 +1595,6 @@ if __name__ == "__main__":
     scenario_k()
     scenario_l()
     scenario_m()
+    scenario_n()
     print("\n" + ("全部通过" if not FAILS else f"失败 {len(FAILS)} 项: {FAILS}"))
     sys.exit(1 if FAILS else 0)

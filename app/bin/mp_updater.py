@@ -22,7 +22,9 @@ MoviePilot fnOS 应用自更新器（重启即升级）
     3. 有新版本 → 下载后端 zip + 前端 dist 到 CONFIG_DIR/update-staging/，
        校验结构与版本号，顺带把新依赖预装好（耗时最长的一步放这里）
     4. 全部齐了才写 manifest.json（最后一步，保证"有清单 = 整包可用"）
-    5. **不碰正在运行的代码**：应用照常用旧版本跑，等下次启动安装
+    5. **不碰正在运行的代码**：应用照常用旧版本跑，新包在暂存区等下一次
+       重启时由 --apply-staged 安装；运行期间由 --watch 常驻守护定时检查
+       并预下载，下一次重启一次生效
     退出码 12 表示"包已备好、待安装"
 
   --apply-staged（cmd/main 启动**最前面**跑，阻塞但只做本地活）
@@ -635,7 +637,8 @@ def save_state(cfg: Config, state: dict) -> None:
 # 十分钟"，而这十分钟里应用是停着的。拆开之后：
 #   * 后台那段：应用已经在跑，用户该干什么干什么，慢点无所谓；
 #   * 启动那段：只做本地替换 + 自检，秒级到分钟级，且完全不依赖网络。
-# 代价是"新版本晚一次重启生效"—— 这个代价换来的可用性远超它。
+# 运行期间由 --watch 常驻守护按间隔检查并预下载，新版本在重启前就绪，
+# 下一次重启一次安装生效（不再需要重启第二次）。
 def _staging_lock(cfg: Config):
     """拿 staging 的互斥锁（阻塞）。后台下载与启动安装不会同时动 staging。
 
@@ -692,6 +695,152 @@ def write_staging_manifest(cfg: Config, data: dict) -> None:
     tmp = root / (STAGING_MANIFEST + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(root / STAGING_MANIFEST)
+
+
+def staged_package_ready(cfg: Config, current: str) -> dict | None:
+    """暂存区里是否已有**比当前版本新且目录完整**的包。
+
+    常驻守护用它判断"已经预下载好了"，避免每轮都把同一个包重复下一遍；
+    目录不完整（清单在、文件缺）不算就绪，交给下载流程覆盖重建。
+    """
+    data = staging_manifest(cfg)
+    if not data or not cfg.staging_dir:
+        return None
+    tag = str(data.get("version") or "")
+    if not tag or not current or version_key(tag) <= version_key(current):
+        return None
+    root = cfg.staging_dir / str(data.get("root") or tag)
+    src_root = root / str(data.get("backend") or "src")
+    if not src_root.is_dir() or not (src_root / "version.py").is_file():
+        return None
+    if data.get("frontend") and not (root / str(data["frontend"])).is_dir():
+        return None
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 后台更新守护（--watch）
+# ---------------------------------------------------------------------------
+# 应用运行期间常驻：按 MP_UPDATE_INTERVAL 定时查版本并预下载到暂存区。
+# 这样上游发版后不用等用户先重启一次去触发下载 —— 包在运行期间就准备好了，
+# 用户下一次重启时启动路径的 --apply-staged 直接安装，一次重启即可换版。
+WATCH_POLL_SECONDS = 60
+
+
+def _watch_interval(cfg: Config) -> int:
+    return max(cfg.get_int("MP_UPDATE_INTERVAL", 21600), 0)
+
+
+def _watch_due(last, interval: int, now: float, defer_until: float = 0.0) -> bool:
+    """这一轮是否到了检查时间（与 _auto_gate 的冷却口径保持一致）。"""
+    if now < defer_until:
+        return False
+    last = float(last or 0)
+    if interval > 0 and last and (now - last) < interval:
+        return False
+    return True
+
+
+def _watch_sleep_seconds(last_main, last_res, interval: int, now: float, *,
+                         main_active: bool, res_active: bool,
+                         defer_until: float = 0.0) -> float:
+    """算下一次唤醒秒数：最多睡一个轮询间隔，保证能及时响应停止事件。
+
+    用 max(1, ...) 防止截止时间已过时忙等；interval=0（关闭冷却）时用 300s
+    作为最小间隔，避免常驻守护把版本查询打成高频请求。
+    """
+    eff = interval if interval > 0 else 300
+    dues = []
+    if main_active:
+        last = float(last_main or 0)
+        due = (last + eff) if last else now
+        dues.append(max(due, defer_until))
+    if res_active:
+        last = float(last_res or 0)
+        due = (last + eff) if last else now
+        dues.append(max(due, defer_until))
+    if not dues:
+        return float(WATCH_POLL_SECONDS)
+    wait = min(dues) - now
+    if wait <= 0:
+        wait = 1.0
+    return float(max(1.0, min(WATCH_POLL_SECONDS, wait)))
+
+
+def _watch_supervisor_alive() -> bool:
+    """主管进程还活着吗？PID 文件不存在/进程已退出则守护自行退出。"""
+    pid_file = os.environ.get("MP_SUPER_PID_FILE")
+    if not pid_file:
+        return True
+    try:
+        pid = int(Path(pid_file).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def do_watch(cfg: Config, args) -> int:
+    """常驻后台：定时检查并预下载主程序与站点资源，就绪后等下一次重启安装。"""
+    pid_path = os.environ.get("MP_WATCH_PID_FILE") or ""
+    if pid_path:
+        try:
+            Path(pid_path).write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+    interval = _watch_interval(cfg)
+    defer_until = 0.0
+    if getattr(args, "defer_first", False):
+        defer_until = time.time() + (interval if interval > 0 else 300)
+    log(f"==> 后台更新守护启动（运行期间定时检查并预下载，间隔 {interval or 300}s）")
+    try:
+        while True:
+            if not _watch_supervisor_alive():
+                log("==> 应用已停止，后台更新守护退出")
+                break
+            state = load_state(cfg)
+            now = time.time()
+            main_enabled = cfg.get_bool("MP_AUTO_UPDATE", True) and cfg.channel != "off"
+            res_enabled = cfg.get_bool("MP_AUTO_UPDATE_RESOURCE", True)
+            if not main_enabled and not res_enabled:
+                log("==> 自动更新与站点资源同步均已关闭，后台更新守护退出")
+                break
+            current = read_py_value(cfg.mp_src / "version.py", "APP_VERSION") or ""
+            staged = staged_package_ready(cfg, current)
+            if main_enabled and not staged and _watch_due(
+                    state.get("checked_at"), interval, now, defer_until):
+                try:
+                    do_stage(cfg, args)
+                except Exception as e:  # noqa: BLE001 - 单轮异常不能拖垮常驻守护
+                    log(f"错误: 后台更新守护本轮检查异常: {e}")
+                state = load_state(cfg)
+            if res_enabled and _watch_due(
+                    state.get("resource_checked_at"), interval, time.time(), defer_until):
+                try:
+                    do_resources(cfg, args)
+                except Exception as e:  # noqa: BLE001
+                    log(f"错误: 后台更新守护本轮资源同步异常: {e}")
+                state = load_state(cfg)
+            now = time.time()
+            current = read_py_value(cfg.mp_src / "version.py", "APP_VERSION") or ""
+            staged = staged_package_ready(cfg, current)
+            time.sleep(_watch_sleep_seconds(
+                state.get("checked_at"), state.get("resource_checked_at"),
+                interval, now,
+                main_active=main_enabled and not staged,
+                res_active=res_enabled,
+                defer_until=defer_until))
+    finally:
+        if pid_path:
+            try:
+                if Path(pid_path).read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    Path(pid_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+    return EXIT_OK
 
 
 def clear_staging(cfg: Config) -> None:
@@ -2669,7 +2818,8 @@ def do_stage(cfg: Config, args) -> int:
     """后台下载：查版本 → 下后端/前端 → 预装依赖 → 写 staging 清单。
 
     **不替换任何正在运行的代码**，也不重启应用。应用照常用当前版本跑，包在
-    CONFIG_DIR/update-staging/ 里等下一次启动（--apply-staged）。
+    CONFIG_DIR/update-staging/ 里等下一次重启（--apply-staged）。应用运行期间
+    由 --watch 常驻守护定时调用本函数，提前把新包下载好，下一次重启一次生效。
 
     为什么把下载整个搬走：整轮自更新里只有下载是慢的（实测 50MB 包在可用镜像上
     4~6 分钟，直连根本下不动）。它挂在启动路径上时，这段时间应用是停着的；
@@ -2783,7 +2933,7 @@ def do_stage(cfg: Config, args) -> int:
             for old in cfg.staging_dir.iterdir():
                 if old.is_dir() and old.name not in (tag, "build"):
                     shutil.rmtree(old, ignore_errors=True)
-            log(f"==> 新版本 {tag} 已下载完成，将在下次启动时安装"
+            log(f"==> 新版本 {tag} 已下载完成，下次重启一次即可安装生效"
                 f"（前端 {'已下载' if fe_dir else '无需更新'}）")
             return EXIT_STAGED
         except Exception as e:  # noqa: BLE001 - 后台失败不影响正在运行的版本
@@ -3063,6 +3213,10 @@ def main() -> int:
                         help="只下载新版本到暂存区（不替换代码），供下次启动安装")
     parser.add_argument("--apply-staged", action="store_true",
                         help="安装暂存区里已下载好的版本（不联网）")
+    parser.add_argument("--watch", action="store_true",
+                        help="常驻后台：应用运行期间定时检查并预下载，下一次重启一次装好")
+    parser.add_argument("--defer-first", action="store_true",
+                        help="配合 --watch：首轮联网推迟一个检查周期（装包/升级后首次启动用）")
     args = parser.parse_args()
 
     cfg = Config()
@@ -3076,6 +3230,8 @@ def main() -> int:
     try:
         if args.apply_staged:
             return do_apply_staged(cfg, args)
+        if args.watch:
+            return do_watch(cfg, args)
         if args.stage:
             return do_stage(cfg, args)
         if args.resources:

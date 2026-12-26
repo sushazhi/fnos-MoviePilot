@@ -332,11 +332,21 @@ def contract_checks() -> None:
     check("L3. wizard 该字段默认关闭",
           '"field": "wizard_gateway_autologin"' in wizard
           and '"initValue": "0"' in wizard.split("wizard_gateway_autologin")[1][:400])
-    # M. 重启路径必须真的调用资源同步，否则"重启即同步"只是文档里的一句话。
-    #    资源包很小，但同样要联网：默认扔后台（run_updater_bg），应用先起来。
-    check("M. cmd/main 启动路径调用 --resources 同步（默认后台）",
-          "--resources" in main
-          and 'run_updater_bg "$MP_RESOURCES_TIMEOUT" --resources --auto' in main)
+    # M. 重启路径必须启动常驻后台更新守护：应用运行期间就定时检查并预下载好，
+    #    下一次重启一次装好（而不是第一次重启后才开始下载，还要再重启第二次）。
+    updater = read(ROOT / "app" / "bin" / "mp_updater.py")
+    check("M. cmd/main 启动路径启动常驻后台更新守护（定时预下载）",
+          "run_updater_watch_bg()" in main
+          and 'exec $wrap "$APP_PYTHON" "$MP_UPDATER" --watch --auto $defer' in main
+          and "run_updater_watch_bg --defer-first" in main)
+    # 装包/升级后的首次启动要延后首轮联网，但守护仍常驻，之后照常定时检查。
+    check("M. 装包/升级后首次启动只延后首轮检查，不丢守护",
+          'if [ "${SKIP_STARTUP_UPDATE}" = "1" ]; then\n        run_updater_watch_bg --defer-first' in main
+          or ('if [ "${SKIP_STARTUP_UPDATE}" = "1" ]; then' in main
+              and 'run_updater_watch_bg --defer-first' in main))
+    check("M. 更新器支持 --watch 常驻模式与首轮延后",
+          '"--watch"' in updater and '"--defer-first"' in updater
+          and "def do_watch(" in updater and "if args.watch:" in updater)
     # M. 资源缺失（repair_resources 非 0）时后端根本起不来，那种情况必须前台等：
     #    兜底调用点要 `|| true`，不能把启动判失败。
     check("M. cmd/main 资源同步失败不阻塞启动",
@@ -344,23 +354,19 @@ def contract_checks() -> None:
     # M. run_updater 必须把 rc=11 当成功（不补 stdio、不打印"未完成"）。
     check("M. run_updater 把 11 视为成功退出码",
           '[ "$rc" != "11" ]' in main and '11)  log "==> 已更新站点资源' in main)
-    # run_updater_bg 跑 --resources 时成功退出码同样是 11（EXIT_RESOURCE_UPDATED）；
-    # 漏掉 11) 分支会把成功的资源同步误报成"后台下载未完成（rc=11）"（2026-12-24 实测）。
-    check("M. run_updater_bg 把资源更新成功码 11 视为成功",
-          '11)  log "==> 后台资源同步完成' in main)
-    # M2. 后台守卫必须按任务种类区分：--stage 与 --resources 会同时启动，
-    #     共用 `pgrep --stage` 守卫会把刚开始的 --resources 误判成"已有下载在进行"
-    #     而跳过（实测 2026-12-21：重启只更新主程序，站点资源从未同步）。
-    check("M2. run_updater_bg 的后台守卫按 --stage / --resources 区分",
-          'local bg_flag="--stage"' in main
-          and 'bg_flag="--resources"' in main
-          and 'pgrep -f "${MP_UPDATER} .*${bg_flag}"' in main)
-    # P. 两段式自更新：启动前只装本地暂存包（不联网），应用起来之后才后台下载。
-    #    顺序是契约 —— 反过来就又变成"重启等下载"，正是这次要修的问题。
+    # M2. 停止路径必须停掉常驻守护并清理 PID 文件，否则应用停掉后守护还会继续
+    #     下载/写状态，下次启动还会出现两个守护抢同一个暂存区。
+    check("M2. stop_app 停止后台更新守护并清理 PID 文件",
+          'WATCH_PID_FILE=' in main
+          and 'kill "$watch_pid"' in main
+          and 'rm -f "$WATCH_PID_FILE"' in main
+          and 'pgrep -f "${MP_UPDATER} .*--watch"' in main)
+    # P. 两段式自更新：启动前只装本地暂存包（不联网），应用起来之后才启动
+    #    常驻守护后台检查/预下载。顺序是契约 —— 反过来就又变成"重启等下载"。
     _i_apply = main.find("--apply-staged")
     _i_start = main.find("start_app || exit 1")
-    _i_stage = main.find("--stage --auto")
-    check("P. 启动前装暂存包 → 起应用 → 之后才后台下载",
+    _i_stage = main.find("run_updater_watch_bg", _i_start) if _i_start >= 0 else -1
+    check("P. 启动前装暂存包 → 起应用 → 之后才启动后台更新守护",
           -1 < _i_apply < _i_start < _i_stage,
           f"apply={_i_apply} start={_i_start} stage={_i_stage}")
     check("P. 三档超时各自独立（安装/下载/资源）",
@@ -370,7 +376,7 @@ def contract_checks() -> None:
     check("P. 旧的 600s 下载超时已移除",
           "MP_UPDATE_TIMEOUT:-600" not in main)
     check("P. run_updater 首个参数为超时值（所有调用点都带上）",
-          main.count('run_updater "$MP_') >= 5
+          main.count('run_updater "$MP_') >= 4
           and "timeout \"$limit\" \"$APP_PYTHON\" \"$MP_UPDATER\"" in main)
 
     # N. 装包升级路径必须跳过启动前的联网更新检查：
