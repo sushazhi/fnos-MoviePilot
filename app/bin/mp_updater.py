@@ -724,7 +724,9 @@ def staged_package_ready(cfg: Config, current: str) -> dict | None:
 # 应用运行期间常驻：按 MP_UPDATE_INTERVAL 定时查版本并预下载到暂存区。
 # 这样上游发版后不用等用户先重启一次去触发下载 —— 包在运行期间就准备好了，
 # 用户下一次重启时启动路径的 --apply-staged 直接安装，一次重启即可换版。
-WATCH_POLL_SECONDS = 60
+# 这不是联网检查间隔（联网检查仍按 MP_UPDATE_INTERVAL，默认 6 小时）；只是守护
+# 空转时醒来确认一下主管进程是否还在的最长睡眠切片，不联网、不写日志。
+WATCH_POLL_SECONDS = 300
 
 
 def _watch_interval(cfg: Config) -> int:
@@ -744,7 +746,8 @@ def _watch_due(last, interval: int, now: float, defer_until: float = 0.0) -> boo
 def _watch_sleep_seconds(last_main, last_res, interval: int, now: float, *,
                          main_active: bool, res_active: bool,
                          defer_until: float = 0.0) -> float:
-    """算下一次唤醒秒数：最多睡一个轮询间隔，保证能及时响应停止事件。
+    """算下一次唤醒秒数：最多睡一个轮询切片，保证能及时响应停止事件。
+    联网检查频率由 MP_UPDATE_INTERVAL 决定（默认 6 小时），这里只是空转上限。
 
     用 max(1, ...) 防止截止时间已过时忙等；interval=0（关闭冷却）时用 300s
     作为最小间隔，避免常驻守护把版本查询打成高频请求。
