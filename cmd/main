@@ -81,9 +81,6 @@ UPDATE_LOG="${TRIM_PKGVAR}/update.log"
 # 目录，只兜住"更新器没来得及 log 出去"的内容（未捕获异常的 traceback、timeout
 # 提示），失败时再把尾巴补进 UPDATE_LOG。
 UPDATE_STDIO_LOG="${MP_TMP}/${APP_NAME}-updater-stdio.log"
-# 常驻后台更新守护的 PID 文件：应用运行期间由它定时检查并把新版本预下载好，
-# 下次重启只需一次启动即可安装；stop_app 按这个 PID 停掉守护，防止泄漏。
-WATCH_PID_FILE="${MP_TMP}/${APP_NAME}-updater-watch.pid"
 
 # 共享目录（用于写诊断日志，trim-cli 可读取）；未导出时跳过共享日志
 SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}"
@@ -157,7 +154,7 @@ is_running() {
 # 这段时间应用是停着的 —— 用户看到的就是"重启要等好几分钟"。
 # 现在：
 #   启动时  run_updater --apply-staged  ← 纯本地：备份 + 替换 + 自检，不联网
-#   起来后  run_updater_watch_bg        ← 常驻后台：定时查版本并预下载下一个包
+#   起来后  supervisor 内置更新守护线程  ← 定时查版本并预下载下一个包
 # 新版本在应用运行期间就下载到暂存区，下一次重启时 --apply-staged 一次装好。
 # 失败一律不影响启动：更新器内部已回滚，这里只记录退出码。
 #   --auto   ：遵守 app.env 的 MP_AUTO_UPDATE 开关与检查冷却（启动路径用）
@@ -230,40 +227,13 @@ run_updater() {
     return $rc
 }
 
-# run_updater_watch_bg [--defer-first]
-# 常驻后台更新守护：应用运行期间定时检查并预下载下一版（主程序 + 站点资源），
-# 这样新版本在下一次重启之前就已经就绪，重启只走启动时的本地安装，一次生效。
-# 脱离前台运行，PID 写入 WATCH_PID_FILE，由 stop_app 负责终止。
-run_updater_watch_bg() {
-    [ -f "$MP_UPDATER" ] || return 0
-    [ -x "$APP_PYTHON" ] || return 0
-    mkdir -p "${MP_TMP}" 2>/dev/null || true
-    if [ -f "$WATCH_PID_FILE" ]; then
-        local old_pid
-        old_pid=$(cat "$WATCH_PID_FILE" 2>/dev/null || true)
-        if is_pid_alive "$old_pid"; then
-            log "==> 后台更新守护已在运行（pid=${old_pid}），跳过重复启动"
-            return 0
-        fi
-        rm -f "$WATCH_PID_FILE"
-    fi
-    local defer=""
-    [ "${1:-}" = "--defer-first" ] && defer="--defer-first"
-    local bg_log="${MP_TMP}/${APP_NAME}-updater-watch.log"
-    local wrap=""
-    command -v setsid >/dev/null 2>&1 && wrap="setsid"
-    log "==> 后台更新守护启动（运行期间定时检查并预下载${defer:+，首轮延后}）"
-    (
-        export MP_SRC FRONTEND_DIR CONFIG_DIR APP_PYTHON MP_TMP SHARE_LOG
-        export TRIM_PKGTMP="$MP_TMP"
-        export MP_UPDATE_LOG="$UPDATE_LOG"
-        export MP_WATCH_PID_FILE="$WATCH_PID_FILE"
-        export MP_SUPER_PID_FILE="$SUPER_PID_FILE"
-        exec $wrap "$APP_PYTHON" "$MP_UPDATER" --watch --auto $defer
-    ) >> "$bg_log" 2>&1 &
-    disown 2>/dev/null || true
-    return 0
-}
+# ---------------------------------------------------------------------------
+# 后台更新守护
+# ---------------------------------------------------------------------------
+# 已并入 supervisor.py 的内置后台线程（复用主管进程的 Python 解释器，不再额外
+# 常驻一个二十多 MB 的独立 Python 进程）。supervisor 通过 cmd/main 在 start_app
+# 时传入的 MP_UPDATE_LOG / MP_TMP / TRIM_PKGTMP / APP_PYTHON / MP_WATCH_DEFER_FIRST
+# 环境变量，按 MP_UPDATE_INTERVAL 定时查版本并预下载。
 
 # ---------------------------------------------------------------------------
 # 启动后目录权限预检（只读、后台、fail-open）
@@ -394,6 +364,9 @@ start_app() {
         BACKEND_PORT="$BACKEND_PORT" FRONTEND_PORT="$FRONTEND_PORT" \
         GATEWAY_SOCK="$GATEWAY_SOCK" LOG_FILE="$LOG_FILE" \
         SHARE_LOG="$SHARE_LOG" PYTHON_BIN="$PYTHON_BIN" \
+        APP_PYTHON="$APP_PYTHON" MP_TMP="$MP_TMP" TRIM_PKGTMP="$MP_TMP" \
+        MP_UPDATE_LOG="$UPDATE_LOG" \
+        MP_WATCH_DEFER_FIRST="${SKIP_STARTUP_UPDATE:-0}" \
         "$APP_PYTHON" "$SUPERVISOR" >> "$SUPER_STDIO_LOG" 2>&1 &
     local super_pid=$!
     echo "$super_pid" > "$SUPER_PID_FILE"
@@ -435,22 +408,7 @@ stop_app() {
         done
         is_pid_alive "$p" && kill -9 "$p" 2>/dev/null || true
     fi
-    # 停止常驻后台更新守护，避免应用停掉后它还在下载/写状态；也避免下一次启动
-    # 出现两个守护同时跑。
-    if [ -f "$WATCH_PID_FILE" ]; then
-        local watch_pid
-        watch_pid=$(cat "$WATCH_PID_FILE" 2>/dev/null || true)
-        if is_pid_alive "$watch_pid"; then
-            kill "$watch_pid" 2>/dev/null || true
-            local w=0
-            while is_pid_alive "$watch_pid" && [ $w -lt 5 ]; do
-                sleep 1
-                w=$((w + 1))
-            done
-            is_pid_alive "$watch_pid" && kill -9 "$watch_pid" 2>/dev/null || true
-        fi
-        rm -f "$WATCH_PID_FILE"
-    fi
+    # 新版守护在 supervisor 进程内；这里兜底清理可能残留的旧版外部 --watch 进程。
     pgrep -f "${MP_UPDATER} .*--watch" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
     # 兜底：清理残留的后端/前端/代理进程
     # 一律使用本应用的绝对路径（${MP_SRC}/${BIN_DIR}）匹配，避免误杀其他应用的
@@ -507,27 +465,20 @@ start)
     # 以上任何一步换掉 app/ 都会连带清空 app/plugins（插件源码），这里在启动前
     # 统一对位一次：插件源码落到数据目录，源码树用软链指过去。
     repair_plugins
+    # 站点资源缺失是"后端起不来"的硬伤（repair_resources 已在上面报警），
+    # 这种情况下不能先攒着：必须在启动 supervisor（它一启动就会拉起内置更新守护）
+    # 之前前台同步一次，避免守护与前台同步抢资源文件。
+    if [ "${SKIP_STARTUP_UPDATE}" != "1" ] && [ "${RES_OK}" != "0" ]; then
+        run_updater "$MP_RESOURCES_TIMEOUT" --resources --auto || true
+        repair_resources
+    fi
     start_app || exit 1
     log "=== started ==="
     # 启动成功后做一次只读目录权限预检（后台、带超时、fail-open；不参与启动返回码）
     run_permcheck_bg || true
-    if [ "${SKIP_STARTUP_UPDATE}" != "1" ]; then
-        # 站点资源缺失是"后端起不来"的硬伤（repair_resources 已在上面报警），
-        # 这种情况下不能先攒着：前台同步一次，再把文件对位一遍。
-        if [ "${RES_OK}" != "0" ]; then
-            run_updater "$MP_RESOURCES_TIMEOUT" --resources --auto || true
-            repair_resources
-        fi
-    fi
-    # 常驻后台更新守护：应用运行期间按 MP_UPDATE_INTERVAL 定时检查并把下一版
-    # 预下载到暂存区，下一次重启一次装好，不需要重启第二次。装包/升级后的首次
-    # 启动用 --defer-first 把首轮联网推迟一个周期，避免刚装完做无意义查询；但
-    # 守护照样常驻，不会像以前那样因为这次跳过而之后永远不检查。
-    if [ "${SKIP_STARTUP_UPDATE}" = "1" ]; then
-        run_updater_watch_bg --defer-first
-    else
-        run_updater_watch_bg
-    fi
+    # 后台更新守护已并入 supervisor.py（启动时自动拉起内置线程）：应用运行期间
+    # 按 MP_UPDATE_INTERVAL 定时检查并预下载，下一次重启一次装好。装包/升级后的
+    # 首次启动通过 MP_WATCH_DEFER_FIRST=1 让首轮联网推迟一个周期，但守护照常常驻。
     exit 0
     ;;
 update)

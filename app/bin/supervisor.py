@@ -20,6 +20,8 @@ MoviePilot fnOS 主管进程
   SHARE_LOG（可选，额外写日志到共享目录，便于诊断）
   MP_MALLOC_TUNING / MP_USE_JEMALLOC / MP_JEMALLOC_PATH（内存调优，见 _malloc_env）
   MP_MEM_LIMIT_MB（后端内存上限；0=按机器总内存 25% 自适应，负数=关闭看门狗）
+  APP_PYTHON / MP_TMP / TRIM_PKGTMP / MP_UPDATE_LOG / MP_WATCH_DEFER_FIRST
+    （内置后台更新守护线程用：复用本进程的 Python 解释器，不再额外常驻独立进程）
 """
 import glob
 import os
@@ -835,6 +837,52 @@ class Services:
         log("全部子服务已停止")
 
 
+def _start_update_watcher():
+    """在主管进程内起后台线程，定时检查并预下载上游更新。
+
+    原先由 cmd/main 单独拉起 `mp_updater.py --watch` 常驻进程，会额外占一个
+    Python 解释器（实测 WorkingSet 约 36.7MB、私有内存约 25.6MB）。这里直接复用
+    supervisor 已常驻的同一套 Python + 标准库，只多一个守护线程（实测增量约
+    11MB WorkingSet / 8.6MB 私有内存），比独立进程省约 25MB。
+    线程为 daemon：主管进程退出时随之结束；下载产物落到暂存区，下一次重启安装。
+    """
+    try:
+        import importlib.util
+        import types
+        updater_path = os.path.join(BIN_DIR, "mp_updater.py")
+        if not os.path.isfile(updater_path):
+            log("更新守护: 缺少 mp_updater.py，跳过")
+            return
+        spec = importlib.util.spec_from_file_location("mp_updater", updater_path)
+        if spec is None or spec.loader is None:
+            log("更新守护: 无法加载 mp_updater.py，跳过")
+            return
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cfg = mod.Config()
+        if not cfg.mp_src or not cfg.mp_src.is_dir():
+            log(f"更新守护: MP_SRC 无效（{cfg.mp_src}），跳过")
+            return
+        defer = os.environ.get("MP_WATCH_DEFER_FIRST", "0") == "1"
+        args = types.SimpleNamespace(
+            watch=True, auto=True, defer_first=defer, force=False,
+            resources=False, check=False, rollback=False,
+            stage=False, apply_staged=False,
+        )
+
+        def _run():
+            try:
+                mod.do_watch(cfg, args)
+            except Exception:
+                log("更新守护线程异常退出: " + traceback.format_exc())
+
+        threading.Thread(target=_run, name="update-watcher", daemon=True).start()
+        log("更新守护: 已启动内置后台线程"
+            + ("（首轮联网推迟一个检查周期）" if defer else ""))
+    except Exception:
+        log("更新守护启动失败: " + traceback.format_exc())
+
+
 def main():
     if not MP_SRC or not VENV_DIR:
         log("错误: 缺少 MP_SRC / VENV_DIR 环境变量")
@@ -862,6 +910,9 @@ def main():
     _cleanup_stale_frontend()
     svc.ensure_all()
     log("主管进程就绪")
+    # 服务起来之后再启动内置更新守护线程：应用运行期间定时检查并预下载，
+    # 下一次重启一次装好；不阻塞启动，也不额外占一个 Python 进程。
+    _start_update_watcher()
 
     while True:
         time.sleep(5)

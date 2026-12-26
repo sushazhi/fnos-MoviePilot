@@ -332,19 +332,23 @@ def contract_checks() -> None:
     check("L3. wizard 该字段默认关闭",
           '"field": "wizard_gateway_autologin"' in wizard
           and '"initValue": "0"' in wizard.split("wizard_gateway_autologin")[1][:400])
-    # M. 重启路径必须启动常驻后台更新守护：应用运行期间就定时检查并预下载好，
-    #    下一次重启一次装好（而不是第一次重启后才开始下载，还要再重启第二次）。
+    # M. 重启路径必须拉起常驻后台更新守护：应用运行期间定时检查并预下载好，
+    #    下一次重启一次装好。守护已并入 supervisor 的内置后台线程，复用主管
+    #    进程的 Python 解释器，不再额外常驻一个独立 Python 进程。
     updater = read(ROOT / "app" / "bin" / "mp_updater.py")
-    check("M. cmd/main 启动路径启动常驻后台更新守护（定时预下载）",
-          "run_updater_watch_bg()" in main
-          and 'exec $wrap "$APP_PYTHON" "$MP_UPDATER" --watch --auto $defer' in main
-          and "run_updater_watch_bg --defer-first" in main)
-    # 装包/升级后的首次启动要延后首轮联网，但守护仍常驻，之后照常定时检查。
-    check("M. 装包/升级后首次启动只延后首轮检查，不丢守护",
-          'if [ "${SKIP_STARTUP_UPDATE}" = "1" ]; then\n        run_updater_watch_bg --defer-first' in main
-          or ('if [ "${SKIP_STARTUP_UPDATE}" = "1" ]; then' in main
-              and 'run_updater_watch_bg --defer-first' in main))
-    check("M. 更新器支持 --watch 常驻模式与首轮延后",
+    supervisor = read(ROOT / "app" / "bin" / "supervisor.py")
+    check("M. supervisor 内置后台更新守护线程（不再另起独立进程）",
+          "def _start_update_watcher()" in supervisor
+          and 'name="update-watcher"' in supervisor
+          and "daemon=True" in supervisor
+          and "mod.do_watch(cfg, args)" in supervisor)
+    check("M. cmd/main 给 supervisor 传更新守护环境（日志/临时目录/首轮延后）",
+          'MP_UPDATE_LOG="$UPDATE_LOG"' in main
+          and 'MP_WATCH_DEFER_FIRST="${SKIP_STARTUP_UPDATE:-0}"' in main
+          and 'APP_PYTHON="$APP_PYTHON" MP_TMP="$MP_TMP" TRIM_PKGTMP="$MP_TMP"' in main)
+    check("M. 装包/升级后首次启动只延后首轮检查，守护仍常驻",
+          "MP_WATCH_DEFER_FIRST" in main and "defer_first=defer" in supervisor)
+    check("M. 更新器仍支持 --watch 常驻模式与首轮延后",
           '"--watch"' in updater and '"--defer-first"' in updater
           and "def do_watch(" in updater and "if args.watch:" in updater)
     # M. 资源缺失（repair_resources 非 0）时后端根本起不来，那种情况必须前台等：
@@ -354,21 +358,23 @@ def contract_checks() -> None:
     # M. run_updater 必须把 rc=11 当成功（不补 stdio、不打印"未完成"）。
     check("M. run_updater 把 11 视为成功退出码",
           '[ "$rc" != "11" ]' in main and '11)  log "==> 已更新站点资源' in main)
-    # M2. 停止路径必须停掉常驻守护并清理 PID 文件，否则应用停掉后守护还会继续
-    #     下载/写状态，下次启动还会出现两个守护抢同一个暂存区。
-    check("M2. stop_app 停止后台更新守护并清理 PID 文件",
-          'WATCH_PID_FILE=' in main
-          and 'kill "$watch_pid"' in main
-          and 'rm -f "$WATCH_PID_FILE"' in main
+    # M2. 不再由 cmd/main 另起 --watch 独立进程；stop_app 只留一条 pgrep 兜底，
+    #     清理升级/手工遗留的旧版外部 --watch 进程。
+    check("M2. 不另起独立 --watch 进程，stop_app 仅兜底清理残留旧进程",
+          "run_updater_watch_bg" not in main
+          and "WATCH_PID_FILE" not in main
           and 'pgrep -f "${MP_UPDATER} .*--watch"' in main)
-    # P. 两段式自更新：启动前只装本地暂存包（不联网），应用起来之后才启动
-    #    常驻守护后台检查/预下载。顺序是契约 —— 反过来就又变成"重启等下载"。
+    # P. 两段式自更新：启动前只装本地暂存包（不联网），起应用后由 supervisor
+    #    就绪时拉起内置守护线程异步检查/预下载。顺序是契约 —— 反过来就又变成
+    #    "重启等下载"。
     _i_apply = main.find("--apply-staged")
     _i_start = main.find("start_app || exit 1")
-    _i_stage = main.find("run_updater_watch_bg", _i_start) if _i_start >= 0 else -1
-    check("P. 启动前装暂存包 → 起应用 → 之后才启动后台更新守护",
-          -1 < _i_apply < _i_start < _i_stage,
-          f"apply={_i_apply} start={_i_start} stage={_i_stage}")
+    _sup_main = supervisor[supervisor.find("def main():"):] if "def main():" in supervisor else ""
+    _i_ready = _sup_main.find("svc.ensure_all()")
+    _i_watch = _sup_main.find("_start_update_watcher()")
+    check("P. 启动前装暂存包 → 起应用 → 主管就绪后才启动内置守护",
+          -1 < _i_apply < _i_start and -1 < _i_ready < _i_watch,
+          f"apply={_i_apply} start={_i_start} ready={_i_ready} watch={_i_watch}")
     check("P. 三档超时各自独立（安装/下载/资源）",
           'MP_APPLY_TIMEOUT="${MP_APPLY_TIMEOUT:-300}"' in main
           and 'MP_UPDATE_TIMEOUT="${MP_UPDATE_TIMEOUT:-1800}"' in main
